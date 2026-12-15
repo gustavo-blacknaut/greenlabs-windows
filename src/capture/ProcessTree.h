@@ -1,10 +1,13 @@
 #pragma once
 
-// Descoberta do processo a excluir do áudio.
+// Descoberta de processos e resolucao de arvores para filtragem de audio.
 //
-// O Discord roda em vários processos (o principal, os renderizadores, o GPU).
-// Só um deles é dono da sessão de áudio, e o WASAPI exclui uma *árvore* - então
-// é preciso achar quem toca som e subir até a raiz da árvore do Discord.
+// O WASAPI Process Loopback aceita apenas UM TargetProcessId por instancia de
+// IAudioClient. Para bloquear simultaneamente QUALQUER instancia do GreenLabs
+// (GreenLabs.exe, portavel, Electron/Desktop, etc.) E todos os aplicativos da
+// lista de exclusao (Discord, TeamSpeak, etc.), enumeramos as sessoes de audio
+// ativas e resolvemos apenas as raizes de processos permitidas para o mixer
+// multi-sessao em modo INCLUDE.
 
 #include <cstdint>
 #include <string>
@@ -15,30 +18,62 @@ namespace gl {
 struct ProcessoNomeado {
     uint32_t pid = 0;
     uint32_t ppid = 0;
-    std::string nome;  // minúsculo, sem .exe
+    std::string nome;     // minusculo, sem .exe
+    std::wstring exeName; // nome original do executavel (szExeFile)
 };
 
-// Uma passada só do Toolhelp32 devolve pid e pid do pai juntos. O capturador
-// antigo fazia duas consultas WMI para a mesma informação, e isso custava caro
-// o bastante para travar a máquina quando repetido a cada conexão.
+struct SessaoAudioInfo {
+    uint32_t pid = 0;
+    bool ativa = false;  // true = AudioSessionStateActive, false = Inactive
+};
+
+struct RaizAudioPermitida {
+    uint32_t pid = 0;
+    std::string nome;
+    bool ativa = false;
+};
+
+// Uma passada so do Toolhelp32 devolve pid, ppid e nome do executavel.
 std::vector<ProcessoNomeado> listarProcessos();
 
-// PIDs que têm sessão de áudio ativa no dispositivo de saída padrão.
+// Caminho completo do executavel via QueryFullProcessImageNameW (vazio se inacessivel).
+std::wstring caminhoCompletoDoProcesso(uint32_t pid);
+
+// Predicado incondicional: retorna true para QUALQUER instancia do GreenLabs:
+// - pid == GetCurrentProcessId()
+// - exeName (minusculo) contem "greenlabs"
+// - fullPath (minusculo) contem "greenlabs" (ex.: electron.exe em greenlabs-desktop)
+bool ehProcessoGreenLabs(uint32_t pid, const std::wstring& exeName, const std::wstring& fullPath);
+
+// Sobrecarga de conveniencia que consulta exeName e caminho completo do PID.
+bool ehProcessoGreenLabs(uint32_t pid);
+
+// PIDs que tem sessao de audio viva no dispositivo de saida padrao.
 std::vector<uint32_t> pidsComSessaoDeAudio();
 
-// Devolve a raiz da árvore de processos a excluir, ou 0 se nenhum dos nomes
-// estiver rodando.
-//
-// `nomes` são fragmentos em minúsculo: "discord" casa com "Discord",
-// "DiscordPTB" e "DiscordCanary".
-//
-// A subida para na primeira vez que o pai NÃO casa com os nomes. Sem essa
-// guarda a subida chega no explorer.exe e a árvore excluída passa a ser a
-// máquina inteira - foi exatamente o que aconteceu na versão 0.2.7 do app em
-// Electron: o Discord acabava dentro da árvore "própria" e nunca era excluído.
+// Sessoes de audio vivas (Active e Inactive, ignorando Expired e PID 0) no
+// dispositivo de saida padrao (eRender, eConsole).
+std::vector<SessaoAudioInfo> sessoesDeAudioAtivas();
+
+// Resolve as raizes de arvores de processos permitidas para o mixer INCLUDE:
+// - Ignora PID 0 e processos encerrados
+// - Bloqueia incondicionalmente qualquer processo GreenLabs e seus descendentes
+// - Bloqueia qualquer processo cujo nome ou ancestral case com appsExcluidos
+// - Nunca sobe para ancestrais que tenham descendentes bloqueados (ex.: explorer.exe)
+// - Deduplica ancestrais/filhos para evitar captura duplicada (eco/2x volume)
+std::vector<RaizAudioPermitida> resolverRaizesAudioPermitidas(
+    const std::vector<std::wstring>& appsExcluidos);
+
+// Devolve a raiz da arvore de processos de um app (usado no modo "So um programa"),
+// ou 0 se nenhum dos nomes estiver rodando (nunca retorna um processo GreenLabs).
 uint32_t acharRaizParaExcluir(const std::vector<std::string>& nomes);
 
-// Nome do processo, ou "?" se ele já morreu. Só para log.
+// Nome do processo, ou "?" se ele ja morreu. So para log.
 std::string nomeDoProcesso(uint32_t pid);
+
+// Lista aplicativos relevantes em execucao (com sessao de audio primeiro,
+// sem processos internos do Windows e SEM nenhum processo GreenLabs),
+// em minusculo e sem ".exe".
+std::vector<std::string> listarAppsEmExecucao();
 
 }  // namespace gl

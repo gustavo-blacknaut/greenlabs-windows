@@ -6,6 +6,7 @@
 
 #include <objbase.h>
 #include <shellapi.h>  // CommandLineToArgvW
+#include <timeapi.h>   // timeBeginPeriod(1) para cadência exata de 60fps
 
 #include <string>
 #include <vector>
@@ -52,10 +53,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     gl::info("GreenLabs iniciando");
     if (!log.empty()) gl::info("log em {}", log);
 
+    // Resolução de timer de 1ms: sem isto, o Windows arredonda sleeps curtos
+    // para 15.6ms, travando captura/encode/pacer em ~32fps no preset de 60fps.
+    ::timeBeginPeriod(1);
+
     // MULTITHREADED porque a captura de áudio, o encoder e a rede tocam em COM
     // a partir das próprias threads.
     const HRESULT inicio = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(inicio)) {
+        ::timeEndPeriod(1);
         ::MessageBoxW(nullptr, L"Nao foi possivel inicializar o COM.", L"GreenLabs", MB_ICONERROR);
         return 1;
     }
@@ -80,10 +86,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         gl::erro("falha ao iniciar");
         ::MessageBoxW(nullptr, texto.c_str(), L"GreenLabs", MB_ICONERROR);
         ::CoUninitialize();
+        ::timeEndPeriod(1);
         return 1;
     }
 
     const int codigo = app.rodar();
     ::CoUninitialize();
+    ::timeEndPeriod(1);
     return codigo;
 }

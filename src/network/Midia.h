@@ -51,8 +51,10 @@ public:
     using AoReceberVideo =
         std::function<void(const std::byte* dados, size_t tamanho, const std::string& faixaId)>;
 
-    // Áudio Opus que chega, um pacote de 20 ms por chamada.
-    using AoReceberAudio = std::function<void(const std::byte* dados, size_t tamanho)>;
+    // Áudio Opus que chega, um pacote de 20 ms por chamada, com o identificador
+    // da faixa (no mesmo formato do vídeo) para decodificação e mute por stream.
+    using AoReceberAudio =
+        std::function<void(const std::byte* dados, size_t tamanho, const std::string& faixaId)>;
 
     ConexaoPar(std::string idDoPar, const ConfigMidia& config);
     ~ConexaoPar();
@@ -110,6 +112,8 @@ public:
     const std::string& idDoPar() const;
     uint64_t pacotesEnviados() const;
     uint64_t bytesEnviados() const;
+    uint64_t pacotesAudioEnviados() const;
+    uint64_t pacotesAudioRecebidos() const;
 
 private:
     struct Interno;

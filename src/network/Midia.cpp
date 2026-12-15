@@ -102,15 +102,19 @@ struct ConexaoPar::Interno {
     std::shared_ptr<rtc::RtpPacketizationConfig> empacotamentoAudio;
     uint32_t carimboAudio = 0;
     void montarAudio(std::shared_ptr<rtc::Track> faixa);
+    void montarRecepcaoAudio(const std::shared_ptr<rtc::Track>& faixa);
+    std::string identificarFaixa(const rtc::Track& faixa) const;
 
     // Faixas que so recebem. Precisam ser guardadas: solta-las fecha a faixa e
-    // o video para de chegar.
+    // o video/audio para de chegar.
     std::vector<std::shared_ptr<rtc::Track>> faixasRecebendo;
     void montarRecepcao(const std::shared_ptr<rtc::Track>& faixa);
 
     std::atomic<bool> aberta{false};
     std::atomic<uint64_t> pacotes{0};
     std::atomic<uint64_t> bytes{0};
+    std::atomic<uint64_t> pacotesAudioEnv{0};
+    std::atomic<uint64_t> pacotesAudioRec{0};
 
     // O primeiro quadro precisa ser chave, e o carimbo de tempo do RTP conta a
     // partir do primeiro envio, não do relógio da máquina.
@@ -222,6 +226,19 @@ ConexaoPar::ConexaoPar(std::string idDoPar, const ConfigMidia& config)
         if (!faixa) return;
 
         if (faixa->description().type() == "audio") {
+            bool jaTemSaida = false;
+            {
+                std::lock_guard t(d_->trava);
+                jaTemSaida = (d_->faixaAudio != nullptr);
+            }
+            if (jaTemSaida) {
+                info("faixa de audio para receber de {} (mid {})", d_->par.substr(0, 8),
+                     faixa->mid());
+                d_->montarRecepcaoAudio(faixa);
+                std::lock_guard t(d_->trava);
+                d_->faixasRecebendo.push_back(std::move(faixa));
+                return;
+            }
             d_->montarAudio(std::move(faixa));
             return;
         }
@@ -281,7 +298,13 @@ void ConexaoPar::aoReceberVideo(AoReceberVideo cb) { d_->aoReceberVideo = std::m
 void ConexaoPar::aoReceberAudio(AoReceberAudio cb) { d_->aoReceberAudio = std::move(cb); }
 
 void ConexaoPar::enviarAudio(const uint8_t* dados, size_t tamanho, int64_t tempoUs) {
-    auto faixa = d_->faixaAudio;
+    std::shared_ptr<rtc::Track> faixa;
+    std::shared_ptr<rtc::RtpPacketizationConfig> emp;
+    {
+        std::lock_guard t(d_->trava);
+        faixa = d_->faixaAudio;
+        emp = d_->empacotamentoAudio;
+    }
     if (!faixa || !faixa->isOpen() || !dados || tamanho == 0) return;
 
     const int64_t primeiroTempoUs = d_->baseDeTempo(tempoUs);
@@ -291,14 +314,18 @@ void ConexaoPar::enviarAudio(const uint8_t* dados, size_t tamanho, int64_t tempo
     // dois pelos relatorios RTCP e segura a imagem esperando o som. Foi o que
     // produziu dois a tres segundos de atraso.
     const double segundos = static_cast<double>(tempoUs - primeiroTempoUs) / 1'000'000.0;
-    if (d_->empacotamentoAudio) {
-        d_->empacotamentoAudio->timestamp =
-            d_->empacotamentoAudio->startTimestamp +
+    if (emp) {
+        emp->timestamp =
+            emp->startTimestamp +
             static_cast<uint32_t>(segundos * static_cast<double>(kRelogioAudio));
     }
 
     try {
         faixa->send(reinterpret_cast<const std::byte*>(dados), tamanho);
+        if (d_->pacotesAudioEnv.fetch_add(1, std::memory_order_relaxed) == 0) {
+            info("primeiro pacote de audio enviado para {} ({} bytes)", d_->par.substr(0, 8),
+                 tamanho);
+        }
     } catch (const std::exception&) {
     }
 }
@@ -308,6 +335,8 @@ bool ConexaoPar::ofertaPendente() const { return d_->esperandoResposta.load(); }
 const std::string& ConexaoPar::idDoPar() const { return d_->par; }
 uint64_t ConexaoPar::pacotesEnviados() const { return d_->pacotes.load(); }
 uint64_t ConexaoPar::bytesEnviados() const { return d_->bytes.load(); }
+uint64_t ConexaoPar::pacotesAudioEnviados() const { return d_->pacotesAudioEnv.load(); }
+uint64_t ConexaoPar::pacotesAudioRecebidos() const { return d_->pacotesAudioRec.load(); }
 
 std::string ConexaoPar::estado() const {
     std::lock_guard trava(d_->trava);
@@ -332,29 +361,10 @@ std::string ConexaoPar::caminhos() const {
 // remessas de 1200 bytes. O H264RtpDepacketizer junta de volta e devolve o
 // quadro inteiro em Annex-B, que e exatamente o formato que o decodificador
 // espera.
-void ConexaoPar::Interno::montarRecepcao(const std::shared_ptr<rtc::Track>& faixa) {
-    // O identificador precisa dizer de QUEM é o vídeo, e não só qual m-line ele
-    // ocupa.
-    //
-    // Aqui ia o mid - "0", "2", "4". Serve de chave, porque é único, mas não
-    // carrega o dono, e era por isso que o nome de quem transmite era chutado
-    // como "o primeiro participante que não sou eu": com três pessoas na sala,
-    // o chute erra. O servidor põe o dono no msid, no formato
-    // "greenlabs-<8 primeiros do dono>", e é de lá que ele sai.
-    //
-    // Sem msid nenhum - servidor antigo, ou outro cliente oferecendo direto -
-    // cai no mid de novo, que é o comportamento de antes.
-    // O mid continua fazendo parte da chave: ele é o único identificador que o
-    // protocolo garante único. O msid entra na frente, quando existe, só para
-    // carregar o dono - e o formato fica "<msid>#<mid>".
-    //
-    // Sem juntar os dois, duas faixas cujo msid fosse igual (a nossa própria,
-    // por exemplo, que é "greenlabs-tela") virariam uma entrada só no mapa, e
-    // duas pessoas transmitindo voltariam a se embaralhar - exatamente o que a
-    // separação por faixa veio resolver.
-    const std::string mid = faixa->description().mid();
+std::string ConexaoPar::Interno::identificarFaixa(const rtc::Track& faixa) const {
+    const std::string mid = faixa.description().mid();
     std::string idDaFaixa = mid;
-    for (const std::string& atributo : faixa->description().attributes()) {
+    for (const std::string& atributo : faixa.description().attributes()) {
         const size_t inicio = atributo.find("greenlabs-");
         if (inicio == std::string::npos) continue;
         size_t fim = atributo.find_first_of(" \t\r\n", inicio);
@@ -362,6 +372,11 @@ void ConexaoPar::Interno::montarRecepcao(const std::shared_ptr<rtc::Track>& faix
         idDaFaixa = atributo.substr(inicio, fim - inicio) + "#" + mid;
         break;
     }
+    return idDaFaixa;
+}
+
+void ConexaoPar::Interno::montarRecepcao(const std::shared_ptr<rtc::Track>& faixa) {
+    const std::string idDaFaixa = identificarFaixa(*faixa);
     info("faixa recebida identificada como {}", idDaFaixa);
 
     // Uma faixa que SÓ recebe precisa do remontador dela.
@@ -460,12 +475,36 @@ void ConexaoPar::Interno::montarEmpacotador(std::shared_ptr<rtc::Track> faixa) {
     faixaVideo = std::move(faixa);
 }
 
+void ConexaoPar::Interno::montarRecepcaoAudio(const std::shared_ptr<rtc::Track>& faixa) {
+    const std::string idDaFaixa = identificarFaixa(*faixa);
+    info("faixa de audio recebida identificada como {}", idDaFaixa);
+
+    if (!faixa->getMediaHandler()) {
+        auto remontador = std::make_shared<rtc::OpusRtpDepacketizer>();
+        remontador->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
+        faixa->setMediaHandler(remontador);
+    }
+
+    // OpusRtpDepacketizer entrega quadros via onFrame (e não onMessage).
+    faixa->onFrame([this, idDaFaixa](rtc::binary dados, rtc::FrameInfo) {
+        if (dados.empty()) return;
+        if (pacotesAudioRec.fetch_add(1, std::memory_order_relaxed) == 0) {
+            info("primeiro pacote de audio recebido na faixa {} ({} bytes)", idDaFaixa,
+                 dados.size());
+        }
+        if (aoReceberAudio) aoReceberAudio(dados.data(), dados.size(), idDaFaixa);
+    });
+}
+
 // montarAudio liga o empacotador e o consumidor da faixa de audio.
 //
 // Opus nao precisa de fragmentacao: um quadro de 20 ms cabe folgado num pacote
 // RTP. Por isso o empacotador generico serve, sem nada especifico de codec.
 void ConexaoPar::Interno::montarAudio(std::shared_ptr<rtc::Track> faixa) {
-    if (faixaAudio) return;
+    {
+        std::lock_guard t(trava);
+        if (faixaAudio) return;
+    }
 
     uint8_t payload = static_cast<uint8_t>(kPayloadOpus);
     if (const int doOutroLado = escolherOpus(faixa->description()); doOutroLado >= 0) {
@@ -477,7 +516,6 @@ void ConexaoPar::Interno::montarAudio(std::shared_ptr<rtc::Track> faixa) {
     // Declara o SSRC na nossa resposta. Sem isto o servidor recebe o RTP e nao
     // sabe a quem entregar - ele registra "Incoming unhandled RTP ssrc(43),
     // OnTrack will not be fired" e o audio some sem erro nenhum do nosso lado.
-    // Mesmo problema que o video ja teve; passei batido no audio.
     try {
         auto descricao = faixa->description();
         descricao.addSSRC(43, "greenlabs-som", "greenlabs", "som");
@@ -486,24 +524,32 @@ void ConexaoPar::Interno::montarAudio(std::shared_ptr<rtc::Track> faixa) {
         erro("nao foi possivel declarar o SSRC do audio: {}", e.what());
     }
 
-    empacotamentoAudio = std::make_shared<rtc::RtpPacketizationConfig>(
+    auto emp = std::make_shared<rtc::RtpPacketizationConfig>(
         43, "greenlabs-som", payload, kRelogioAudio);
 
-    auto empacotador = std::make_shared<rtc::RtpPacketizer>(empacotamentoAudio);
-    empacotador->addToChain(std::make_shared<rtc::RtcpSrReporter>(empacotamentoAudio));
+    auto empacotador = std::make_shared<rtc::RtpPacketizer>(emp);
+    empacotador->addToChain(std::make_shared<rtc::RtcpSrReporter>(emp));
     empacotador->addToChain(std::make_shared<rtc::RtcpNackResponder>());
     empacotador->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
     empacotador->addToChain(std::make_shared<rtc::OpusRtpDepacketizer>());
     faixa->setMediaHandler(empacotador);
 
-    faixa->onMessage(
-        [this](rtc::binary dados) {
-            // O que chega e o payload do RTP: um quadro Opus inteiro.
-            if (aoReceberAudio && !dados.empty()) aoReceberAudio(dados.data(), dados.size());
-        },
-        nullptr);
+    const std::string idDaFaixa = identificarFaixa(*faixa);
+    // OpusRtpDepacketizer entrega quadros via onFrame (não onMessage!).
+    faixa->onFrame([this, idDaFaixa](rtc::binary dados, rtc::FrameInfo) {
+        if (dados.empty()) return;
+        if (pacotesAudioRec.fetch_add(1, std::memory_order_relaxed) == 0) {
+            info("primeiro pacote de audio recebido na faixa {} ({} bytes)", idDaFaixa,
+                 dados.size());
+        }
+        if (aoReceberAudio) aoReceberAudio(dados.data(), dados.size(), idDaFaixa);
+    });
 
-    faixaAudio = std::move(faixa);
+    {
+        std::lock_guard t(trava);
+        empacotamentoAudio = std::move(emp);
+        faixaAudio = std::move(faixa);
+    }
     info("faixa de audio pronta com {} usando payload type {}", par.substr(0, 8), payload);
 }
 

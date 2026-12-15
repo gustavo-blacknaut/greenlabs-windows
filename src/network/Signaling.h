@@ -60,8 +60,9 @@ public:
     void definirOuvintes(Ouvintes ouvintes);
 
     // Conecta e já entra na sala. Bloqueia só até o WebSocket abrir; o "joined"
-    // chega depois, pelo ouvinte.
-    bool entrar(const std::string& servidor, const std::string& sala, const std::string& nome);
+    // chega depois, pelo ouvinte. `senha` é opcional para salas protegidas.
+    bool entrar(const std::string& servidor, const std::string& sala, const std::string& nome,
+                const std::string& senha = {});
     void sair();
 
     bool conectado() const;

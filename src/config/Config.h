@@ -16,13 +16,21 @@ struct Config {
     std::string servidor;
     std::string sala = "call1";
     std::string nome;
-    int qualidade = 1;  // índice na tabela de qualidades
+    int qualidade = 4;  // índice na tabela de qualidades (4 = 1080p 30fps)
     int monitor = 0;
 
     // Transmitir o som do sistema junto com a tela. Ligado é o padrão, porque
     // é o motivo de o GreenLabs existir; desligado serve a quem só quer
     // mostrar a tela - e gasta menos banda e menos máquina.
     bool audio = true;
+
+    // Exclusão de aplicativos na captura de áudio WASAPI (ex.: Discord).
+    bool excluirApps = true;
+    // false = Tudo menos lista (padrão: Discord), true = Só um programa
+    bool modoWhitelistAudio = false;
+    std::string appAudioUnico;
+    std::vector<std::string> appsExcluidos = {
+        "discord", "discordptb", "discordcanary", "discorddevelopment"};
 
     // Volume do que CHEGA da chamada, de 0 a 100. Nao mexe no volume do
     // Windows: abaixa so a chamada, deixando jogo e musica como estao.
@@ -38,14 +46,23 @@ struct Config {
     // Em quantos quadros o palco se divide: 1, 2 ou 4.
     int divisoes = 1;
 
-    // Servidores já usados, do mais recente para o mais antigo. Quem entra numa
-    // sala hoje volta nela amanhã, e digitar o endereço de novo toda vez é o
-    // tipo de atrito que faz a pessoa desistir.
+    struct ServidorSalvo {
+        std::string endereco;
+        std::string sala = "call1";
+        std::string apelido;
+        bool padrao = false;
+    };
+
+    // Servidores salvos (com sala, apelido opcional e estrela de padrão).
+    std::vector<ServidorSalvo> servidoresSalvos;
+
+    // Lista legada de endereços (mantida sincronizada para compatibilidade).
     std::vector<std::string> servidores;
 
-    // Põe um servidor no topo da lista, sem repetir. Guarda no máximo seis:
-    // além disso vira lista de histórico, não de atalho.
-    void lembrarServidor(const std::string& endereco);
+    // Põe um servidor no topo da lista, sem repetir. Guarda no máximo dez.
+    void lembrarServidor(const std::string& endereco, const std::string& salaAtual = "call1",
+                         const std::string& apelidoAtual = {});
+    void definirServidorPadrao(size_t indice);
 
     // Devolve o padrão quando o arquivo não existe ou está corrompido: perder a
     // preferência é chato, travar a abertura do aplicativo é pior.

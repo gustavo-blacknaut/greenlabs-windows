@@ -12,6 +12,19 @@
 
 Unicode true
 
+!ifndef VERSAO
+  !define VERSAO "2.0.0"
+!endif
+!ifndef SAIDA
+  !define SAIDA "..\build\Release\bin\GreenLabs-Setup-${VERSAO}.exe"
+!endif
+!ifndef ICONE
+  !define ICONE "..\assets\logo.ico"
+!endif
+!ifndef EXECUTAVEL
+  !define EXECUTAVEL "..\build\Release\bin\GreenLabs.exe"
+!endif
+
 !define NOME     "GreenLabs"
 !define EMPRESA  "GreenCodes"
 !define CHAVE    "GreenLabs"
@@ -55,6 +68,7 @@ Section "Principal" SecPrincipal
 
   SetOutPath "$INSTDIR"
   File "${EXECUTAVEL}"
+  File /nonfatal "..\build\Release\bin\greenlabs-server.exe"
 
   WriteRegStr HKCU "Software\${CHAVE}" "InstallDir" "$INSTDIR"
   WriteUninstaller "$INSTDIR\Desinstalar.exe"
@@ -80,6 +94,7 @@ Section "Uninstall"
   IfErrors 0 +3
     MessageBox MB_OK|MB_ICONEXCLAMATION "Feche o GreenLabs e tente desinstalar novamente."
     Abort
+  Delete "$INSTDIR\greenlabs-server.exe"
   Delete "$INSTDIR\Desinstalar.exe"
   RMDir "$INSTDIR"
 

@@ -84,7 +84,8 @@ public:
     // para cada pessoa transmitindo. Sem ela havia um cache so, e mostrar duas
     // telas ao mesmo tempo era impossivel - a segunda sobrescrevia a primeira a
     // cada quadro.
-    void video(const std::string& chave, ID3D11Texture2D* textura, const D2D1_RECT_F& area);
+    void video(const std::string& chave, ID3D11Texture2D* textura, const D2D1_RECT_F& area,
+               float zoom = 1.0f, float panX = 0.0f, float panY = 0.0f);
     void miniatura(const std::string& chave, ID3D11Texture2D* textura, const D2D1_RECT_F& area);
 
     // Houve algum quadro para esta chave.

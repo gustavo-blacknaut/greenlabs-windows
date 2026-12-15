@@ -419,8 +419,37 @@ void WebSocketClient::Interno::laco() {
         if (opcode == opPong) continue;
         if (opcode == opFechar) {
             enviarQuadro(opFechar, nullptr, 0);
-            const std::string motivo = dados.size() > 2
-                ? std::string(dados.begin() + 2, dados.end()) : "servidor encerrou a conexao";
+            uint16_t codigo = 0;
+            std::string motivo;
+            if (dados.size() >= 2) {
+                codigo = static_cast<uint16_t>((static_cast<uint16_t>(dados[0]) << 8) | dados[1]);
+                if (dados.size() > 2) {
+                    motivo.assign(dados.begin() + 2, dados.end());
+                }
+            }
+            if (motivo.empty()) {
+                switch (codigo) {
+                    case 4001:
+                    case 1008:
+                        motivo = "Senha incorreta";
+                        break;
+                    case 1013:
+                        motivo = "Sala cheia";
+                        break;
+                    case 4003:
+                        motivo = "Acesso negado pela sala";
+                        break;
+                    case 4004:
+                        motivo = "Sala nao encontrada";
+                        break;
+                    default:
+                        motivo = "servidor encerrou a conexao";
+                        break;
+                }
+            }
+            if (codigo != 0) {
+                aviso("websocket fechado pelo servidor (codigo {}): {}", codigo, motivo);
+            }
             encerrar(motivo);
             return;
         }

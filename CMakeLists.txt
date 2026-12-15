@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(GreenLabs
-    VERSION 1.1.8
-    DESCRIPTION "Cliente nativo do GreenLabs Live Streaming"
+    VERSION 2.0.0
+    DESCRIPTION "Cliente nativo do GreenLabs 2.0 Live Streaming"
     LANGUAGES C CXX)
 
 if(NOT WIN32)
@@ -116,6 +116,7 @@ add_library(greenlabs_core STATIC
     src/capture/AudioCapture.cpp
     src/capture/CameraCapture.cpp
     src/capture/ScreenCapture.cpp
+    src/capture/WindowCapture.cpp
     src/capture/Cursor.cpp
     src/video/ColorConverter.cpp
     src/encoder/VideoEncoder.cpp
@@ -126,6 +127,7 @@ add_library(greenlabs_core STATIC
     src/network/Signaling.cpp
     src/network/Midia.cpp
     src/network/Pacer.cpp
+    src/network/Hospedeiro.cpp
     src/config/Config.cpp
     ui/Renderizador.cpp
     ui/Bandeja.cpp
@@ -166,6 +168,10 @@ target_link_libraries(greenlabs_core PUBLIC
     dwrite        # interface: texto
     shell32       # CommandLineToArgvW
     windowscodecs # WIC: decodifica o PNG da logo
+    dwmapi        # DwmGetWindowAttribute: enumeração de janelas sem cloaked
+    winmm         # timeBeginPeriod(1): resolução de timer de 1ms para 60fps reais
+    iphlpapi      # GetAdaptersAddresses: IPs LAN/VPN para hospedagem local
+    urlmon        # URLDownloadToFileW: download sob demanda do cloudflared
 )
 
 # ------------------------------------------------------------ nossos alvos
@@ -221,4 +227,9 @@ if(BUILD_TESTING)
     target_include_directories(greenlabs-testes PRIVATE src)
     greenlabs_flags(greenlabs-testes)
     add_test(NAME fila_audio COMMAND greenlabs-testes)
+
+    add_executable(greenlabs-testes-processos tools/testes/process_tree_test.cpp)
+    target_link_libraries(greenlabs-testes-processos PRIVATE greenlabs_core)
+    greenlabs_flags(greenlabs-testes-processos)
+    add_test(NAME process_tree_greenlabs COMMAND greenlabs-testes-processos)
 endif()

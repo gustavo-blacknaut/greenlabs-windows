@@ -249,11 +249,11 @@ bool VideoEncoder::Interno::ajustarCodecApi() {
     VARIANT v;
     ::VariantInit(&v);
 
-    // Modo de baixa latência: sem lookahead, sem reordenar. É a diferença entre
-    // dezenas de milissegundos e alguns.
+    // Modo de baixa latência e tempo real: sem lookahead, sem reordenar.
     v.vt = VT_BOOL;
     v.boolVal = VARIANT_TRUE;
     definir(CODECAPI_AVLowLatencyMode, v);
+    definir(CODECAPI_AVEncCommonRealTime, v);
 
     v.vt = VT_UI4;
     v.ulVal = eAVEncCommonRateControlMode_CBR;
@@ -291,22 +291,15 @@ bool VideoEncoder::Interno::ajustarCodecApi() {
     v.ulVal = 1;
     definir(CODECAPI_AVEncVideoMaxNumRefFrame, v);
 
-    // Equilíbrio entre qualidade e velocidade no meio, e nao no extremo.
-    //
-    // Ja tentei 0 (tudo para velocidade) achando que cortaria atraso. Cortou o
-    // tempo de encode e INCHOU o quadro: o quadro-chave saltou de 101 KB para
-    // 149 KB, porque codificar mais rapido e codificar menos eficiente. Quadro
-    // maior e mais bytes na rede, e na saida de casa isso custa muito mais
-    // atraso do que os microssegundos economizados no chip.
+    // Prioriza velocidade para sustentar 60fps reais sem sobrecarregar a GPU.
     v.vt = VT_UI4;
-    v.ulVal = 50;
+    v.ulVal = 25;
     definir(CODECAPI_AVEncCommonQualityVsSpeed, v);
 
-    if (config.intervaloChaveSegundos > 0) {
-        v.vt = VT_UI4;
-        v.ulVal = config.intervaloChaveSegundos * config.fps;
-        definir(CODECAPI_AVEncMPVGOPSize, v);
-    }
+    const uint32_t gopSeg = config.intervaloChaveSegundos > 0 ? config.intervaloChaveSegundos : 2;
+    v.vt = VT_UI4;
+    v.ulVal = gopSeg * config.fps;
+    definir(CODECAPI_AVEncMPVGOPSize, v);
     return true;
 }
 
@@ -343,14 +336,17 @@ void VideoEncoder::pedirQuadroChave() { d_->pedidoDeChave.store(true); }
 bool VideoEncoder::codificar(ID3D11Texture2D* nv12, int64_t tempoUs) {
     if (!d_->iniciado || !nv12) return false;
 
-    // Assíncrono: só empurra depois que o encoder pedir. Empurrar antes rende
-    // MF_E_NOTACCEPTING e o quadro se perde em silêncio.
+    // Assíncrono: só empurra depois que o encoder pedir. Se ainda estiver
+    // terminando o quadro anterior (~1-3ms no NVENC/AMF/QSV), aguarda até 6ms
+    // drenando eventos (com timeBeginPeriod(1), cada espera é ~1ms) em vez de
+    // descartar prematuramente.
     if (d_->assincrono) {
         d_->drenarEventos();
+        for (int tentativa = 0; tentativa < 6 && d_->entradasPedidas <= 0; ++tentativa) {
+            ::Sleep(1);
+            d_->drenarEventos();
+        }
         if (d_->entradasPedidas <= 0) {
-            // O encoder ainda está mastigando o quadro anterior. Em tempo real
-            // a resposta certa é largar este e seguir para o próximo - esperar
-            // só empilharia atraso, que é exatamente o que não se quer.
             d_->quadrosDescartados.fetch_add(1);
             return true;
         }
@@ -398,17 +394,14 @@ bool VideoEncoder::codificar(ID3D11Texture2D* nv12, int64_t tempoUs) {
     }
 
     if (d_->assincrono) {
-        // O MFT publica o HaveOutput e o proximo NeedInput logo depois de
-        // aceitar a entrada, mas nao instantaneamente. Uma unica passada quase
-        // sempre encontra a fila vazia, e sem o proximo NeedInput o ciclo para:
-        // era por isso que a codificacao morria depois de dois quadros.
-        // Algumas passadas curtas custam quase nada e mantem o ciclo vivo.
-        for (int i = 0; i < 20 && d_->entradasPedidas == 0; ++i) {
-            d_->drenarEventos();
-            if (d_->entradasPedidas > 0) break;
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
-        }
+        // Drena eventos imediatamente sem dormir (sleep_for travava o loop em
+        // 15.6ms por quadro, derrubando 60fps para ~32fps). O encoder assíncrono
+        // em hardware processa em paralelo na GPU enquanto o laço segue livre.
         d_->drenarEventos();
+        for (int i = 0; i < 3 && d_->entradasPedidas == 0; ++i) {
+            ::SwitchToThread();
+            d_->drenarEventos();
+        }
     } else {
         d_->colherSaida();
     }

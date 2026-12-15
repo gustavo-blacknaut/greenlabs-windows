@@ -9,6 +9,7 @@
 #include <wincodec.h>  // WIC: decodifica o PNG da logo
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <map>
 #include <string>
 
@@ -69,7 +70,7 @@ struct Renderizador::Interno {
     };
     std::map<std::string, Video> videos;
     Video& videoDe(const std::string& chave);
-    void desenhar(Video& v, const D2D1_RECT_F& area);
+    void desenhar(Video& v, const D2D1_RECT_F& area, float zoom, float panX, float panY);
 
     ComPtr<ID2D1Bitmap1> bitmapLogo;
     bool tentouLogo = false;
@@ -356,9 +357,10 @@ void Renderizador::comecarQuadro() { d_->contexto2d->BeginDraw(); }
 
 void Renderizador::terminarQuadro() {
     d_->contexto2d->EndDraw();
-    // Intervalo 1: acompanha o refresh do monitor. Zero rasgaria a imagem e
-    // gastaria GPU à toa numa interface que quase não muda.
-    const HRESULT resultado = d_->cadeia->Present(1, 0);
+    // Present(0, 0) com FLIP_DISCARD: o DWM do Windows já compõe sem rasgar e
+    // nunca trava o laço de captura/encode esperando um vsync perdido (o que
+    // derrubava 60fps para 30fps ao passar 0.5ms do orçamento de 16.6ms).
+    const HRESULT resultado = d_->cadeia->Present(0, 0);
 
     // O Present é onde o reset da GPU costuma aparecer primeiro. Marcar aqui
     // faz o resto do programa saber que precisa se refazer, em vez de seguir
@@ -389,7 +391,7 @@ void Renderizador::fundoAmbiente() {
     preparar(d_->brilhoAzul, tema::cor(0x53A8FF, 0.16f));
     const auto area = D2D1::RectF(0, 0, largura(), altura());
     if (d_->brilhoVerde) {
-        d_->brilhoVerde->SetCenter(D2D1::Point2F(largura() * 0.18f, -24));
+        d_->brilhoVerde->SetCenter(D2D1::Point2F(largura() * 0.18f, -altura() * 0.04f));
         d_->contexto2d->FillRectangle(area, d_->brilhoVerde.Get());
     }
     if (d_->brilhoAzul) {
@@ -467,7 +469,7 @@ float Renderizador::larguraDoTexto(const std::wstring& conteudo, Fonte fonte) {
     }
     DWRITE_TEXT_METRICS medidas{};
     arranjo->GetMetrics(&medidas);
-    if (d_->largurasTexto.size() >= 256) d_->largurasTexto.clear();
+    if (d_->largurasTexto.size() >= 2048) d_->largurasTexto.clear();
     d_->largurasTexto.emplace(chave, medidas.widthIncludingTrailingWhitespace);
     return medidas.widthIncludingTrailingWhitespace;
 }
@@ -502,12 +504,12 @@ bool Renderizador::temQuadro(const std::string& chave) const {
 }
 
 void Renderizador::video(const std::string& chave, ID3D11Texture2D* textura,
-                         const D2D1_RECT_F& area) {
+                         const D2D1_RECT_F& area, float zoom, float panX, float panY) {
     Interno::Video& v = d_->videoDe(chave);
 
     // Sem textura nova: repinta a última. Ver o comentário no cabeçalho.
     if (!textura) {
-        if (v.bitmap) d_->desenhar(v, area);
+        if (v.bitmap) d_->desenhar(v, area, zoom, panX, panY);
         return;
     }
 
@@ -547,12 +549,13 @@ void Renderizador::video(const std::string& chave, ID3D11Texture2D* textura,
     }
 
     d_->contexto->CopyResource(v.copia.Get(), textura);
-    d_->desenhar(v, area);
+    d_->desenhar(v, area, zoom, panX, panY);
 }
 
 void Renderizador::esquecerVideo(const std::string& chave) { d_->videos.erase(chave); }
 
-void Renderizador::Interno::desenhar(Video& v, const D2D1_RECT_F& area) {
+void Renderizador::Interno::desenhar(Video& v, const D2D1_RECT_F& area,
+                                     float zoom, float panX, float panY) {
     if (!v.bitmap || v.largura == 0 || v.altura == 0) return;
 
     // Encaixa mantendo a proporção: esticar a tela de alguém é feio e engana
@@ -571,13 +574,25 @@ void Renderizador::Interno::desenhar(Video& v, const D2D1_RECT_F& area) {
     const float x = area.left + (larguraArea - largura) / 2.0f;
     const float y = area.top + (alturaArea - altura) / 2.0f;
 
-    // Guarda onde a imagem REALMENTE caiu. A área pedida é o palco inteiro; a
-    // imagem ocupa só o retângulo com a proporção certa dentro dela. Quem
-    // desenha etiqueta em cima do vídeo precisa deste retângulo, não do palco -
-    // senão a etiqueta fica boiando na faixa preta ao lado da imagem.
     v.destino = D2D1::RectF(x, y, x + largura, y + altura);
 
-    contexto2d->DrawBitmap(v.bitmap.Get(), v.destino, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+    if (zoom > 1.001f) {
+        const float scaledW = largura * zoom;
+        const float scaledH = altura * zoom;
+        const float maxPanX = (std::max)(0.0f, (scaledW - larguraArea) * 0.5f);
+        const float maxPanY = (std::max)(0.0f, (scaledH - alturaArea) * 0.5f);
+        const float cPanX = (std::max)(-maxPanX, (std::min)(maxPanX, panX));
+        const float cPanY = (std::max)(-maxPanY, (std::min)(maxPanY, panY));
+        const float cx = (area.left + area.right) * 0.5f + cPanX;
+        const float cy = (area.top + area.bottom) * 0.5f + cPanY;
+        const auto zoomed = D2D1::RectF(cx - scaledW * 0.5f, cy - scaledH * 0.5f,
+                                        cx + scaledW * 0.5f, cy + scaledH * 0.5f);
+        contexto2d->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
+        contexto2d->DrawBitmap(v.bitmap.Get(), zoomed, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+        contexto2d->PopAxisAlignedClip();
+    } else {
+        contexto2d->DrawBitmap(v.bitmap.Get(), v.destino, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+    }
 }
 
 }  // namespace gl

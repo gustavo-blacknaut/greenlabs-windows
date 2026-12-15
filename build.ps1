@@ -17,12 +17,20 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$vs   = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools'
+$vs = $null
+$vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path $vswhere) {
+    $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+}
+if (-not $vs) {
+    $vs = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools'
+}
 $sdk  = 'C:\Program Files (x86)\Windows Kits\10'
 
 $msvc = Get-ChildItem "$vs\VC\Tools\MSVC" -Directory |
         Sort-Object Name -Descending | Select-Object -First 1
 $sdkV = Get-ChildItem "$sdk\Include" -Directory |
+        Where-Object { $_.Name -match '^\d+\.' } |
         Sort-Object Name -Descending | Select-Object -First 1
 
 if (-not $msvc) { throw "MSVC nao encontrado em $vs" }

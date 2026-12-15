@@ -8,26 +8,18 @@
 namespace gl {
 namespace {
 
-// O pacer espalha um pouco mais rápido do que o encoder produz. Espalhar na
-// taxa exata faria cada quadro acima da média atrasar o seguinte.
-constexpr double kFolga = 1.5;
+// O pacer espalha mais rápido do que o encoder produz para não acumular atraso
+// em 1080p60 (8.5 Mbps).
+constexpr double kFolga = 2.0;
 
-// Teto do espalhamento por chamada.
-//
-// Isto é o que impede o remédio de virar doença: quem chama aqui é a thread da
-// interface, a mesma que captura e desenha. A 30 quadros por segundo há 33 ms
-// de orçamento no total, e 10 ms consumiam quase um terço dele - a captura caía
-// junto. 5 ms tira o pico da rajada e deixa o resto do orçamento em paz.
-constexpr auto kMaximoEspalhado = std::chrono::milliseconds(5);
+// Teto curto (3ms): com timeBeginPeriod(1) ativo, tira picos de keyframe sem
+// roubar orçamento do ciclo de 16.6ms de 60fps.
+constexpr auto kMaximoEspalhado = std::chrono::milliseconds(3);
 
-// Abaixo disto não há rajada que valha espalhar. Um quadro P comum cabe em
-// poucos pacotes e sai sem incomodar ninguém; o que entope a fila do roteador é
-// o quadro-chave, com dezenas deles. Espalhar os pequenos só somaria atraso a
-// cada quadro sem tirar carga nenhuma da rede.
-constexpr size_t kMinimoParaEspalhar = 16;
+// Apenas rajadas reais (keyframes > ~28 KB) são espalhadas; quadros P normais
+// em 60fps saem imediatamente com 0ms de atraso.
+constexpr size_t kMinimoParaEspalhar = 24;
 
-// Menor pausa que vale a pena pedir ao sistema. Abaixo disso o próprio
-// escalonador do Windows já erra mais que o intervalo.
 constexpr auto kPasso = std::chrono::milliseconds(1);
 
 }  // namespace

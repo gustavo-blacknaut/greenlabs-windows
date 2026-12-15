@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <objbase.h>  // CoInitializeEx: WIN32_LEAN_AND_MEAN tira o COM do windows.h
+#include <timeapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -121,6 +122,7 @@ int main(int argc, char** argv) {
     // Sem isto o Windows reporta dimensões escaladas em telas com DPI alto e a
     // medição sai errada.
     ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ::timeBeginPeriod(1);
 
     const HRESULT inicioCom = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(inicioCom)) {
@@ -151,16 +153,8 @@ int main(int argc, char** argv) {
     std::atomic<uint32_t> maiorPacote{0};
     std::atomic<double> picoAbsoluto{0.0};
 
-    uint32_t pidExcluido = 0;
     if (!opcoes.semAudio) {
-        pidExcluido = gl::acharRaizParaExcluir(opcoes.excluir);
-        if (pidExcluido == 0) {
-            gl::aviso(
-                "nenhum dos aplicativos a excluir esta rodando; a captura vai pegar tudo. "
-                "Para testar a exclusao de verdade, abra o Discord e rode de novo.");
-        }
-
-        const bool ok = audio.iniciar(pidExcluido, [&](const float* dados, uint32_t quadros) {
+        const bool ok = audio.iniciarExcluindo(opcoes.excluir, [&](const float* dados, uint32_t quadros) {
             quadrosAudio.fetch_add(quadros, std::memory_order_relaxed);
             pacotesAudio.fetch_add(1, std::memory_order_relaxed);
             guardarMaior(maiorPacote, quadros);
@@ -297,6 +291,7 @@ int main(int argc, char** argv) {
     const double decorrido =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - inicio).count();
 
+    const size_t sessoesAtivasFim = audio.sessoesAtivas();
     audio.parar();
     if (codificando) encoder.parar();
     if (arquivo) std::fclose(arquivo);
@@ -361,13 +356,8 @@ int main(int argc, char** argv) {
     if (!opcoes.semAudio) {
         const uint64_t quadros = quadrosAudio.load();
         std::puts("");
-        std::puts("AUDIO  (WASAPI process loopback, modo EXCLUDE)");
-        if (pidExcluido != 0) {
-            std::printf("  excluido           : arvore do pid %u (%s)\n", pidExcluido,
-                        gl::nomeDoProcesso(pidExcluido).c_str());
-        } else {
-            std::puts("  excluido           : nada (nenhum dos aplicativos estava rodando)");
-        }
+        std::puts("AUDIO  (WASAPI process loopback, mixer dinamico multi-sessao INCLUDE)");
+        std::printf("  sessoes misturadas : %zu\n", sessoesAtivasFim);
         std::printf("  quadros capturados : %llu  (%.0f/s, esperado ~48000/s)\n",
                     (unsigned long long)quadros, quadros / decorrido);
         std::printf("  pacotes            : %llu  (maior: %u quadros = %.1f ms)\n",
@@ -395,13 +385,8 @@ int main(int argc, char** argv) {
 
     std::puts("============================================================");
     std::puts("");
-    if (pidExcluido != 0) {
-        std::puts("Para confirmar a exclusao: toque som no Discord E em outro aplicativo ao");
-        std::puts("mesmo tempo. O pico deve subir com o outro aplicativo e NAO subir quando so");
-        std::puts("o Discord estiver tocando.");
-        std::puts("");
-    }
 
     ::CoUninitialize();
+    ::timeEndPeriod(1);
     return erroFatal ? 1 : 0;
 }

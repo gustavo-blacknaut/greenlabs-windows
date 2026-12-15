@@ -258,4 +258,93 @@ inline void aoVivo(Renderizador& r, const D2D1_RECT_F& area, const D2D1_COLOR_F&
     r.retangulo(encaixar(area, lado), cor, lado / 2);
 }
 
+/// Alto-falante (com ondas ou cortado quando mudo).
+inline void som(Renderizador& r, const D2D1_RECT_F& area, const D2D1_COLOR_F& cor,
+                bool mutado = false, float lado = 14.0f, float traco = 1.5f) {
+    const auto a = encaixar(area, lado);
+    const float cy = (a.top + a.bottom) / 2.0f;
+    const float caixaDir = a.left + lado * 0.30f;
+    const float coneDir = a.left + lado * 0.58f;
+
+    // Corpo do alto-falante
+    r.contorno(D2D1::RectF(a.left, cy - lado * 0.18f, caixaDir, cy + lado * 0.18f), cor, 1.0f, traco);
+    r.linha(caixaDir, cy - lado * 0.18f, coneDir, a.top + 1.0f, cor, traco);
+    r.linha(caixaDir, cy + lado * 0.18f, coneDir, a.bottom - 1.0f, cor, traco);
+    r.linha(coneDir, a.top + 1.0f, coneDir, a.bottom - 1.0f, cor, traco);
+
+    if (mutado) {
+        r.linha(coneDir + 2.5f, cy - 3.5f, a.right, cy + 3.5f, cor, traco);
+        r.linha(a.right, cy - 3.5f, coneDir + 2.5f, cy + 3.5f, cor, traco);
+    } else {
+        const float w1 = coneDir + 2.5f;
+        r.linha(w1, cy - 2.5f, w1 + 1.5f, cy, cor, traco);
+        r.linha(w1 + 1.5f, cy, w1, cy + 2.5f, cor, traco);
+        const float w2 = coneDir + 5.2f;
+        r.linha(w2, cy - 4.5f, w2 + 1.8f, cy, cor, traco);
+        r.linha(w2 + 1.8f, cy, w2, cy + 4.5f, cor, traco);
+    }
+}
+
+/// Uma janela de aplicativo (retângulo com barra de título).
+inline void janela(Renderizador& r, const D2D1_RECT_F& area, const D2D1_COLOR_F& cor,
+                   float lado = 14.0f, float traco = 1.4f) {
+    const auto a = encaixar(area, lado);
+    r.contorno(a, cor, 2.0f, traco);
+    const float barraY = a.top + lado * 0.28f;
+    r.linha(a.left, barraY, a.right, barraY, cor, traco);
+}
+
+/// Um olho (ou olho cortado quando oculto), para mostrar/ocultar prévia.
+inline void olho(Renderizador& r, const D2D1_RECT_F& area, const D2D1_COLOR_F& cor,
+                 bool oculto = false, float lado = 14.0f, float traco = 1.4f) {
+    const auto a = encaixar(area, lado);
+    const float cx = (a.left + a.right) * 0.5f;
+    const float cy = (a.top + a.bottom) * 0.5f;
+    const float ry = lado * 0.28f;
+    r.contorno(D2D1::RectF(a.left, cy - ry, a.right, cy + ry), cor, ry, traco);
+    const float pupila = lado * 0.14f;
+    r.retangulo(D2D1::RectF(cx - pupila, cy - pupila, cx + pupila, cy + pupila), cor, pupila);
+    if (oculto) {
+        r.linha(a.left + 1.0f, a.bottom - 1.0f, a.right - 1.0f, a.top + 1.0f, cor, traco + 0.2f);
+    }
+}
+
+/// Um elo de corrente, para copiar link de convite.
+inline void link(Renderizador& r, const D2D1_RECT_F& area, const D2D1_COLOR_F& cor,
+                 float lado = 14.0f, float traco = 1.5f) {
+    const auto a = encaixar(area, lado);
+    const float cy = (a.top + a.bottom) * 0.5f;
+    const float h = lado * 0.24f;
+    const float w = lado * 0.44f;
+    r.contorno(D2D1::RectF(a.left, cy - h, a.left + w, cy + h), cor, h, traco);
+    r.contorno(D2D1::RectF(a.right - w, cy - h, a.right, cy + h), cor, h, traco);
+    r.linha(a.left + w - 2.0f, cy, a.right - w + 2.0f, cy, cor, traco);
+}
+
+/// Uma estrela (cheia ou vazada), para marcar servidor padrão.
+inline void estrela(Renderizador& r, const D2D1_RECT_F& area, const D2D1_COLOR_F& cor,
+                    bool cheia = false, float lado = 13.0f, float traco = 1.3f) {
+    const auto a = encaixar(area, lado);
+    const float cx = (a.left + a.right) * 0.5f;
+    const float cy = (a.top + a.bottom) * 0.5f;
+    const float rExt = lado * 0.48f;
+    const float rInt = lado * 0.21f;
+    float px[10], py[10];
+    for (int i = 0; i < 10; ++i) {
+        const float ang = -1.5707963f + static_cast<float>(i) * 0.6283185f;
+        const float rad = (i % 2 == 0) ? rExt : rInt;
+        px[i] = cx + std::cos(ang) * rad;
+        py[i] = cy + std::sin(ang) * rad;
+    }
+    for (int i = 0; i < 10; ++i) {
+        const int next = (i + 1) % 10;
+        r.linha(px[i], py[i], px[next], py[next], cor, cheia ? traco + 0.7f : traco);
+    }
+    if (cheia) {
+        r.retangulo(D2D1::RectF(cx - rInt * 0.85f, cy - rInt * 0.85f,
+                                cx + rInt * 0.85f, cy + rInt * 0.85f),
+                    cor, rInt * 0.85f);
+    }
+}
+
 }  // namespace gl::icone

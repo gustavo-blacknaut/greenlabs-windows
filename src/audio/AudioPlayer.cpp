@@ -100,20 +100,28 @@ bool AudioPlayer::iniciar() {
     if (d_->rodando.load()) return true;
 
     ComPtr<IMMDeviceEnumerator> enumerador;
-    if (FAILED(::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                  IID_PPV_ARGS(&enumerador)))) {
+    HRESULT resultado = ::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                           IID_PPV_ARGS(&enumerador));
+    if (FAILED(resultado)) {
+        erro("saida de audio: MMDeviceEnumerator falhou: {}", hr(resultado));
         return false;
     }
 
     ComPtr<IMMDevice> dispositivo;
-    if (FAILED(enumerador->GetDefaultAudioEndpoint(eRender, eConsole, &dispositivo))) return false;
-    if (FAILED(dispositivo->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                     reinterpret_cast<void**>(d_->cliente.GetAddressOf())))) {
+    resultado = enumerador->GetDefaultAudioEndpoint(eRender, eConsole, &dispositivo);
+    if (FAILED(resultado)) {
+        erro("saida de audio: GetDefaultAudioEndpoint falhou: {}", hr(resultado));
+        return false;
+    }
+    resultado = dispositivo->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                      reinterpret_cast<void**>(d_->cliente.GetAddressOf()));
+    if (FAILED(resultado)) {
+        erro("saida de audio: Activate(IAudioClient) falhou: {}", hr(resultado));
         return false;
     }
 
     // Float32 a 48 kHz estéreo: o mesmo formato que sai do decodificador, então
-    // não há conversão no caminho.
+    // não há conversão no caminho (e AUTOCONVERTPCM cuida se o driver exigir outra taxa).
     WAVEFORMATEXTENSIBLE formato{};
     formato.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
     formato.Format.nChannels = static_cast<WORD>(kCanaisAudio);
@@ -127,24 +135,75 @@ bool AudioPlayer::iniciar() {
     formato.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 
     const REFERENCE_TIME duracao = 20 * 10000;  // 20 ms
-    if (FAILED(d_->cliente->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                       AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
-                                           AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                                       duracao, 0,
-                                       reinterpret_cast<WAVEFORMATEX*>(&formato), nullptr))) {
-        erro("saida de audio: Initialize falhou");
-        return false;
+    const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+                        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    resultado = d_->cliente->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, duracao, 0,
+                                        reinterpret_cast<WAVEFORMATEX*>(&formato), nullptr);
+    if (FAILED(resultado)) {
+        aviso("saida de audio: Initialize(EXTENSIBLE) falhou ({}); tentando WAVE_FORMAT_IEEE_FLOAT",
+              hr(resultado));
+        WAVEFORMATEX simples{};
+        simples.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+        simples.nChannels = static_cast<WORD>(kCanaisAudio);
+        simples.nSamplesPerSec = kTaxaAudio;
+        simples.wBitsPerSample = 32;
+        simples.nBlockAlign = static_cast<WORD>(kCanaisAudio * 4);
+        simples.nAvgBytesPerSec = kTaxaAudio * simples.nBlockAlign;
+        simples.cbSize = 0;
+        resultado = d_->cliente->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, duracao, 0, &simples,
+                                            nullptr);
+        if (FAILED(resultado)) {
+            erro("saida de audio: Initialize falhou: {}", hr(resultado));
+            d_->cliente.Reset();
+            return false;
+        }
     }
 
     d_->evento = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!d_->evento || FAILED(d_->cliente->SetEventHandle(d_->evento))) return false;
-    if (FAILED(d_->cliente->GetBufferSize(&d_->buffer))) return false;
-    if (FAILED(d_->cliente->GetService(IID_PPV_ARGS(&d_->render)))) return false;
+    if (!d_->evento) {
+        erro("saida de audio: CreateEventW falhou");
+        d_->cliente.Reset();
+        return false;
+    }
+    resultado = d_->cliente->SetEventHandle(d_->evento);
+    if (FAILED(resultado)) {
+        erro("saida de audio: SetEventHandle falhou: {}", hr(resultado));
+        ::CloseHandle(d_->evento);
+        d_->evento = nullptr;
+        d_->cliente.Reset();
+        return false;
+    }
+    resultado = d_->cliente->GetBufferSize(&d_->buffer);
+    if (FAILED(resultado)) {
+        erro("saida de audio: GetBufferSize falhou: {}", hr(resultado));
+        ::CloseHandle(d_->evento);
+        d_->evento = nullptr;
+        d_->cliente.Reset();
+        return false;
+    }
+    resultado = d_->cliente->GetService(IID_PPV_ARGS(&d_->render));
+    if (FAILED(resultado)) {
+        erro("saida de audio: GetService(IAudioRenderClient) falhou: {}", hr(resultado));
+        ::CloseHandle(d_->evento);
+        d_->evento = nullptr;
+        d_->cliente.Reset();
+        return false;
+    }
+
+    resultado = d_->cliente->Start();
+    if (FAILED(resultado)) {
+        erro("saida de audio: Start falhou: {}", hr(resultado));
+        d_->render.Reset();
+        ::CloseHandle(d_->evento);
+        d_->evento = nullptr;
+        d_->cliente.Reset();
+        return false;
+    }
 
     d_->rodando.store(true);
-    d_->cliente->Start();
     d_->thread = std::thread([this] { d_->laco(); });
-    info("saida de audio: alvo 80 ms, anel sem trava, correcao de ate 2%");
+    info("saida de audio: alvo 80 ms, anel sem trava, buffer {} quadros", d_->buffer);
     return true;
 }
 

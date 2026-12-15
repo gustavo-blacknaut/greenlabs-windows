@@ -1,18 +1,20 @@
 #pragma once
 
-// Captura do áudio do sistema com um aplicativo de fora.
+// Captura de audio do sistema com bloqueio garantido de GreenLabs + lista de exclusao.
 //
-// Usa WASAPI process loopback em modo EXCLUDE: pega tudo que está tocando na
-// máquina - jogo, Spotify, navegador, sons do sistema - MENOS a árvore de
-// processos indicada. O aplicativo excluído continua tocando normalmente nos
-// alto-falantes de quem transmite; ele só não entra na captura.
+// O WASAPI Process Loopback aceita apenas UM TargetProcessId em modo EXCLUDE.
+// Por isso, no modo "Tudo, menos Discord/lista", usamos um mixer dinamico
+// multi-sessao em modo INCLUDE:
+//   - Enumera periodicamente as sessoes de audio ativas no dispositivo padrao
+//   - Bloqueia INCONDICIONALMENTE qualquer instancia do GreenLabs (exe/caminho/PID)
+//   - Bloqueia todos os aplicativos em appsExcluidos (e suas arvores)
+//   - Abre um cliente INCLUDE (48 kHz estereo float32) por raiz permitida
+//   - Mixa em ticks monotonicos de 10 ms (480 quadros) com soft-clip [-1, 1]
+//   - Quando nenhum app permitido esta tocando, entrega silencio limpo (NUNCA
+//     cai em loopback do sistema sem filtro que vazaria Discord ou GreenLabs)
 //
-// É exclusão na origem, não mute. Ninguém fica sem ouvir nada.
-//
-// Porte de electron/AudioCapture.cs do repositório em Electron. O que sumiu na
-// tradução: o servidor HTTP local (aqui o consumidor recebe direto), o handler
-// COM montado à mão (o WRL resolve) e as consultas WMI (Toolhelp32 é mais
-// barato).
+// No modo "So um programa" / janela unica, usa uma unica sessao INCLUDE
+// orientada a eventos (recusando qualquer processo GreenLabs).
 
 #include <cstdint>
 #include <functional>
@@ -29,11 +31,10 @@ struct FormatoAudio {
 
 class AudioCapture {
 public:
-    // Chamado na thread de áudio, com o buffer do WASAPI ainda em mãos: os
-    // dados são float32 intercalados (L,R,L,R...) e valem só durante a chamada.
+    // Chamado na thread de audio com dados float32 intercalados (L,R,L,R...) a
+    // 48 kHz estereo. Os dados valem apenas durante a chamada.
     //
-    // Roda em thread de tempo real. Não alocar, não travar, não fazer E/S aqui:
-    // segurar essa chamada estoura o buffer e sai como estalo no áudio.
+    // Roda em thread de tempo real. Nao alocar, nao travar, nao fazer E/S aqui.
     using Consumidor = std::function<void(const float* intercalado, uint32_t quadros)>;
 
     AudioCapture();
@@ -42,17 +43,32 @@ public:
     AudioCapture(const AudioCapture&) = delete;
     AudioCapture& operator=(const AudioCapture&) = delete;
 
-    // pidExcluir é a raiz da árvore a deixar de fora (ver ProcessTree.h).
-    // Passar 0 captura tudo, sem exclusão nenhuma.
-    bool iniciar(uint32_t pidExcluir, Consumidor consumidor);
+    // Modo exclusao ("Tudo, menos Discord" + qualquer lista de apps excluidos):
+    // bloqueia SEMPRE todos os processos GreenLabs alem de appsExcluidos.
+    bool iniciarExcluindo(const std::vector<std::wstring>& appsExcluidos, Consumidor consumidor);
+    bool iniciarExcluindo(const std::vector<std::string>& appsExcluidos, Consumidor consumidor);
+
+    // Modo inclusao unica ("So um programa" / captura de janela unica):
+    // captura apenas a arvore de pidAlvo; recusa se pidAlvo for GreenLabs.
+    bool iniciarIncluindo(uint32_t pidAlvo, Consumidor consumidor);
+
+    // Compatibilidade com chamadas legadas:
+    // incluirApenas=true -> iniciarIncluindo(pidAlvo, consumidor)
+    // incluirApenas=false -> iniciarExcluindo({}, consumidor) (ainda bloqueia todo GreenLabs)
+    bool iniciar(uint32_t pidAlvo, Consumidor consumidor, bool incluirApenas = false);
+
     void parar();
 
     bool ativo() const;
     FormatoAudio formato() const;
     uint32_t pidExcluido() const;
+    bool modoInclusao() const;
+    bool usandoFallback() const;
+    size_t sessoesAtivas() const;
+    uint64_t pacotesCapturados() const;
+    std::string ultimoErro() const;
 
-    // Quadros descartados pelo WASAPI por não termos lido a tempo. Deve ficar
-    // em zero; qualquer número aqui é sinal de consumidor lento.
+    // Quadros descartados pelo WASAPI por descontinuidade. Deve ficar em zero.
     uint64_t quadrosComFalha() const;
 
 private:

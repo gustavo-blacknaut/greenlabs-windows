@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <thread>
@@ -19,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "audio/AudioCodec.h"
@@ -30,8 +32,10 @@
 #include "config/Config.h"
 #include "capture/ProcessTree.h"
 #include "capture/ScreenCapture.h"
+#include "capture/WindowCapture.h"
 #include "decoder/VideoDecoder.h"
 #include "encoder/VideoEncoder.h"
+#include "network/Hospedeiro.h"
 #include "network/Midia.h"
 #include "network/Signaling.h"
 #include "ui/Icones.h"
@@ -102,10 +106,44 @@ struct Qualidade {
 };
 
 constexpr Qualidade kQualidades[] = {
-    {L"720p  30fps",  1280,  720, 30, 2'200'000},
-    {L"1080p 30fps", 1920, 1080, 30, 4'500'000},
-    {L"1080p 60fps", 1920, 1080, 60, 7'500'000},
+    {L"480p 24fps",   854,  480, 24, 1'200'000},
+    {L"480p 30fps",   854,  480, 30, 1'500'000},
+    {L"720p 30fps",  1280,  720, 30, 3'000'000},
+    {L"720p 60fps",  1280,  720, 60, 5'000'000},
+    {L"1080p 30fps", 1920, 1080, 30, 5'500'000},
+    {L"1080p 60fps", 1920, 1080, 60, 8'500'000},
 };
+
+std::wstring nomeAmigavelApp(const std::string& proc) {
+    if (proc == "msedge") return L"Microsoft Edge";
+    if (proc == "chrome") return L"Google Chrome";
+    if (proc == "firefox") return L"Firefox";
+    if (proc == "opera" || proc == "opera_gx") return L"Opera";
+    if (proc == "brave") return L"Brave";
+    if (proc == "spotify") return L"Spotify";
+    if (proc == "discord" || proc == "discordptb" || proc == "discordcanary" ||
+        proc == "discorddevelopment") return L"Discord";
+    if (proc == "vlc") return L"VLC";
+    if (proc == "obs64" || proc == "obs32") return L"OBS Studio";
+    if (proc == "steam" || proc == "steamwebhelper") return L"Steam";
+    if (proc == "code") return L"VS Code";
+    if (proc == "teams" || proc == "ms-teams") return L"Teams";
+    if (proc == "whatsapp") return L"WhatsApp";
+    if (proc == "telegram") return L"Telegram";
+    std::wstring w = paraW(proc);
+    if (!w.empty()) w[0] = static_cast<wchar_t>(::towupper(w[0]));
+    return w;
+}
+
+// Extrai o identificador comum do dono da faixa ("greenlabs-XXXXXXXX") para
+// parear vídeo e áudio do mesmo participante no controle de mute por stream.
+std::string chaveDonoDaFaixa(const std::string& faixaId) {
+    if (faixaId.rfind("greenlabs-", 0) == 0 && faixaId.size() >= 18) {
+        return faixaId.substr(0, 18);
+    }
+    const size_t hash = faixaId.find('#');
+    return hash == std::string::npos ? faixaId : faixaId.substr(0, hash);
+}
 
 // Campo de texto: guarda o conteúdo e se está com o foco. O desenho fica na
 // Aplicacao, que é quem conhece o layout.
@@ -114,6 +152,7 @@ struct Campo {
     std::wstring dica;
     D2D1_RECT_F area{};
     bool focado = false;
+    bool senha = false;
 
     // Ctrl+A não tem seleção parcial aqui: ou tudo está marcado, ou nada. É o
     // que a combinação faz na prática num campo de uma linha - marca tudo para
@@ -208,8 +247,47 @@ struct Aplicacao::Interno {
     std::chrono::steady_clock::time_point marcaVideo = std::chrono::steady_clock::now();
     AudioCapture audio;
     AudioEncoder audioEnc;
-    AudioDecoder audioDec;
+    std::mutex travaAudioDec;
+    std::map<std::string, std::unique_ptr<AudioDecoder>> audioDecodificadores;
+    std::unordered_set<std::string> streamsMutadas;
+    std::map<std::string, int> volumesStreams;
+    std::vector<float> pcmEscalado;
+    std::unordered_set<std::string> streamsOcultas;
     AudioPlayer alto;
+    std::chrono::steady_clock::time_point ultimaTentativaAlto{};
+    std::wstring erroAudio;
+
+    bool streamMutada(const std::string& faixaId) {
+        std::lock_guard t(travaAudioDec);
+        return streamsMutadas.count(chaveDonoDaFaixa(faixaId)) > 0;
+    }
+    void alternarMuteStream(const std::string& faixaId) {
+        const std::string chave = chaveDonoDaFaixa(faixaId);
+        std::lock_guard t(travaAudioDec);
+        if (!streamsMutadas.erase(chave)) streamsMutadas.insert(chave);
+    }
+    int volumeStream(const std::string& faixaId) {
+        const std::string chave = chaveDonoDaFaixa(faixaId);
+        std::lock_guard t(travaAudioDec);
+        auto it = volumesStreams.find(chave);
+        return it == volumesStreams.end() ? 100 : it->second;
+    }
+    void definirVolumeStream(const std::string& faixaId, int pct) {
+        const int clamped = (std::max)(0, (std::min)(100, pct));
+        const std::string chave = chaveDonoDaFaixa(faixaId);
+        std::lock_guard t(travaAudioDec);
+        volumesStreams[chave] = clamped;
+    }
+    bool streamOculta(const std::string& faixaId) const {
+        return streamsOcultas.count(faixaId) > 0;
+    }
+    void alternarOcultarStream(const std::string& faixaId) {
+        if (!streamsOcultas.erase(faixaId)) {
+            streamsOcultas.insert(faixaId);
+            std::lock_guard t(travaTransmissoes);
+            if (noPalco == faixaId) noPalco.clear();
+        }
+    }
 
     // Reaproveitada a cada pacote de audio: alocar numa thread de tempo real e
     // o tipo de coisa que sai como estalo.
@@ -278,6 +356,20 @@ struct Aplicacao::Interno {
     Campo campoNome{L"", L"como os outros vão te ver"};
     Campo campoServidor{L"", L"exemplo.com:25640"};
     Campo campoSala{L"call1", L"call1"};
+    Campo campoSenha{L"", L"opcional", {}, false, true};
+    Campo campoNovoApp{L"", L"ex: teamspeak, obs64, spotify"};
+    Campo campoNovoServidor{L"", L"exemplo.com:25640"};
+    Campo campoNovaSala{L"call1", L"call1"};
+    Campo campoNovoApelido{L"", L"apelido opcional"};
+    Campo campoPortaHospedar{L"25640", L"25640"};
+
+    Hospedeiro hospedeiro;
+    bool hospedarTunel = true;
+    D2D1_RECT_F btHospedarTunel{}, btHospedarIniciar{}, btHospedarBaixarTunel{};
+    D2D1_RECT_F btCopiarLinkPub{}, btUsarLinkPub{};
+    D2D1_RECT_F btCopiarIpLocal{}, btUsarIpLocal{};
+    D2D1_RECT_F btCopiarIpVpn{}, btUsarIpVpn{};
+    void copiarTexto(const std::wstring& texto, const std::wstring& msgToast);
 
     Config config;
     std::vector<D2D1_RECT_F> btServidores;
@@ -304,6 +396,32 @@ struct Aplicacao::Interno {
 
     // As câmeras que vão na transmissão, pelo caminho do dispositivo.
     std::vector<std::string> camerasEscolhidas;
+
+    // Captura de janelas individuais (sem borda amarela).
+    std::vector<WindowInfo> janelasDisponiveis;
+    std::vector<HWND> janelasLigadas;
+    std::vector<std::unique_ptr<WindowCapture>> janelasCapturadas;
+    std::vector<ID3D11Texture2D*> quadrosJanelas;
+
+    bool janelaLigada(HWND h) const {
+        return std::find(janelasLigadas.begin(), janelasLigadas.end(), h) != janelasLigadas.end();
+    }
+    void abrirJanelasCapturadas() {
+        fecharJanelasCapturadas();
+        for (HWND h : janelasLigadas) {
+            if (!::IsWindow(h)) continue;
+            auto cap = std::make_unique<WindowCapture>();
+            if (cap->iniciar(h, tela.dispositivo(), tela.contexto())) {
+                janelasCapturadas.push_back(std::move(cap));
+            }
+        }
+        quadrosJanelas.resize(janelasCapturadas.size(), nullptr);
+    }
+    void fecharJanelasCapturadas() {
+        for (auto& j : janelasCapturadas) j->parar();
+        janelasCapturadas.clear();
+        quadrosJanelas.clear();
+    }
 
     bool telaLigada(int indice) const {
         return std::find(telasLigadas.begin(), telasLigadas.end(), indice) != telasLigadas.end();
@@ -348,7 +466,7 @@ struct Aplicacao::Interno {
 
     bool montarEncoder(uint32_t largura, uint32_t altura, const Qualidade& q);
     void trocarPrincipal(int novo);
-    int qualidadeEscolhida = 1;  // 1080p 30fps
+    int qualidadeEscolhida = 4;  // 1080p 30fps
 
     // Mandar o som do sistema junto com a tela. Só vale para o que sai daqui:
     // o que chega dos outros toca sempre.
@@ -527,27 +645,63 @@ struct Aplicacao::Interno {
     Modal modal = Modal::Nenhum;
     bool modalAberto() const { return modal != Modal::Nenhum; }
 
-    int abaModal = 0;  // 0 telas, 1 câmeras
+    int abaModal = 0;  // 0 telas, 1 janelas, 2 câmeras (se houver)
     std::vector<int> telasNoModal;
+    std::vector<HWND> janelasNoModal;
     std::vector<std::string> camerasNoModal;
-    bool audioNoModal = true;
-    int qualidadeNoModal = 1;
+    int modoAudioNoModal = 0;  // 0 tudo menos Discord, 1 só um programa, 2 sem som
+    std::string appAudioNoModal;
+    int qualidadeNoModal = 4;
 
-    D2D1_RECT_F btModalFechar{}, btModalConfirmar{}, btModalAudio{};
-    D2D1_RECT_F btAbaTelas{}, btAbaCameras{};
+    D2D1_RECT_F btModalFechar{}, btModalConfirmar{};
+    D2D1_RECT_F btModalModoAudio[3]{};
+    std::vector<D2D1_RECT_F> btModalAppsAudio;
+    D2D1_RECT_F btAbaTelas{}, btAbaJanelas{}, btAbaCameras{};
     std::vector<D2D1_RECT_F> btCartoesModal;
+    std::vector<std::unique_ptr<WindowCapture>> previasJanelasModal;
+    std::chrono::steady_clock::time_point ultimaPreviaJanela{};
 
     // Modal de configuracao.
-    int abaConfig = 0;  // 0 conexao, 1 servidores
+    int abaConfig = 0;  // 0 conexao, 1 audio, 2 servidores, 3 diagnostico
     std::wstring avisoConfig;
+    float rolagemConfig = 0;
     float alturaConteudoConfig = 0;
+    D2D1_RECT_F areaRolavelConfig{};
     std::vector<D2D1_RECT_F> btAbasConfig;
     std::vector<D2D1_RECT_F> btServidoresConfig;
+    std::vector<D2D1_RECT_F> btFavoritarServidor;
     std::vector<D2D1_RECT_F> btRemoverServidor;
+    D2D1_RECT_F btAdicionarServidor{};
+    std::vector<D2D1_RECT_F> btRemoverAppExcluido;
+    std::vector<std::string> appsRodando;
+    std::vector<D2D1_RECT_F> btAppsRodando;
+    D2D1_RECT_F btModoBlacklist{}, btModoWhitelist{}, btModoSemSom{};
+    D2D1_RECT_F btAdicionarApp{}, btRestaurarApps{}, btAtualizarApps{};
     D2D1_RECT_F btConfigConcluir{}, btSalvarPadrao{}, btRestaurar{}, btEngrenagem{};
     D2D1_RECT_F btLimparLog{};
     D2D1_RECT_F btRecolherPainel{};
     bool painelRecolhido = false;
+
+    // Toast discreto (ex: "Link copiado!").
+    std::wstring toastTexto;
+    std::chrono::steady_clock::time_point toastExpira{};
+    void mostrarToast(const std::wstring& texto) {
+        toastTexto = texto;
+        toastExpira = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    }
+    void desenharToast();
+    void copiarLinkConvite();
+
+    // Tooltip do botão atualmente sob o ponteiro.
+    std::wstring dicaAtual;
+    D2D1_RECT_F areaDica{};
+    void registrarDica(const D2D1_RECT_F& area, const std::wstring& texto) {
+        if (sobre(area)) {
+            dicaAtual = texto;
+            areaDica = area;
+        }
+    }
+    void desenharDica();
 
     // Barra de acoes: em quantos quadros o palco se divide, e os botoes dela.
     //
@@ -555,14 +709,55 @@ struct Aplicacao::Interno {
     // sobram ficam vazios de proposito: sem eles, a unica transmissao pularia de
     // tamanho a cada pessoa que entra.
     int divisoes = 1;
-    D2D1_RECT_F btBarraFonte{}, btBarraCamera{}, btBarraSair{}, btBarraTransmitir{};
+    D2D1_RECT_F btBarraFonte{}, btBarraCamera{}, btBarraAudio{}, btBarraLink{}, btBarraSair{}, btBarraTransmitir{};
     std::vector<D2D1_RECT_F> btDivisoes;
     void desenharBarraDeAcoes();
+    void iniciarAudioSomente();
+    void pararAudioSomente();
+    void alternarAudioAoVivo();
+
+    // Zoom & Pan por quadro do palco.
+    struct EstadoZoom {
+        float zoom = 1.0f;
+        float panX = 0.0f;
+        float panY = 0.0f;
+    };
+    std::map<std::string, EstadoZoom> zoomsQuadros;
+    bool arrastandoPan = false;
+    std::string chavePan;
+    float panInicioMouseX = 0.0f;
+    float panInicioMouseY = 0.0f;
+    float panInicioX = 0.0f;
+    float panInicioY = 0.0f;
+    D2D1_RECT_F areaPanAtiva{};
 
     // Os quadros do palco e o que ha em cada um, para o clique saber onde caiu.
     std::vector<D2D1_RECT_F> btQuadros;
     std::vector<std::string> chavesQuadros;
     D2D1_RECT_F btExpandirQuadro{};
+    std::vector<D2D1_RECT_F> btMutarQuadros;
+    std::vector<std::string> chavesMutarQuadros;
+    std::vector<D2D1_RECT_F> btOcultarQuadros;
+    std::vector<std::string> chavesOcultarQuadros;
+    std::vector<D2D1_RECT_F> btResetZoomQuadros;
+    std::vector<std::string> chavesResetZoomQuadros;
+    std::vector<D2D1_RECT_F> btMutarSidebar;
+    std::vector<std::string> chavesMutarSidebar;
+    std::vector<D2D1_RECT_F> btOcultarSidebar;
+    std::vector<std::string> chavesOcultarSidebar;
+    std::vector<D2D1_RECT_F> btVolumesSidebar;
+    std::vector<std::string> chavesVolumesSidebar;
+    bool arrastandoVolumeStream = false;
+    std::string chaveVolumeStream;
+    D2D1_RECT_F barraVolumeStreamAtiva{};
+
+    void ajustarVolumeStreamPor(float x) {
+        const float largura = barraVolumeStreamAtiva.right - barraVolumeStreamAtiva.left;
+        if (largura <= 0 || chaveVolumeStream.empty()) return;
+        const float fracao = (x - barraVolumeStreamAtiva.left) / largura;
+        const int novo = static_cast<int>((fracao < 0 ? 0 : (fracao > 1 ? 1 : fracao)) * 100.0f + 0.5f);
+        definirVolumeStream(chaveVolumeStream, novo);
+    }
 
     // Campo desenhado sem o rotulo por cima - dentro do modal o rotulo ja vem
     // separado, e o desenharCampo original o desenha acima da area.
@@ -614,6 +809,8 @@ struct Aplicacao::Interno {
     // Só a thread de captura toca isto. Ela é dona do quadro da duplicação, e
     // é ela que o libera - por isso a interface nunca desenha a partir daqui.
     ID3D11Texture2D* quadroAtual = nullptr;
+    ComPtr<ID3D11Texture2D> ultimoQuadroTela;
+    std::chrono::steady_clock::time_point ultimaCopiaPrevia{};
 
     // A prévia que a interface desenha é uma CÓPIA publicada pela thread de
     // captura, em rodízio de dois. Sem a cópia, a interface leria a textura da
@@ -750,18 +947,15 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
         // redimensionamento passa a ser nosso, no WM_NCHITTEST abaixo.
         case WM_NCCALCSIZE:
             if (w) {
-                // Maximizada é o caso especial: sem descontar a borda, a janela
-                // avança por cima da barra de tarefas.
-                if (::IsZoomed(janela)) {
-                    auto* p = reinterpret_cast<NCCALCSIZE_PARAMS*>(l);
-                    const int bx = ::GetSystemMetrics(SM_CXSIZEFRAME) +
-                                   ::GetSystemMetrics(SM_CXPADDEDBORDER);
-                    const int by = ::GetSystemMetrics(SM_CYSIZEFRAME) +
-                                   ::GetSystemMetrics(SM_CXPADDEDBORDER);
-                    p->rgrc[0].left += bx;
-                    p->rgrc[0].right -= bx;
-                    p->rgrc[0].top += by;
-                    p->rgrc[0].bottom -= by;
+                // Maximizada (fora de tela cheia F11): alinha exatamente com a
+                // área de trabalho do monitor para NUNCA cobrir a barra de tarefas.
+                if (::IsZoomed(janela) && !(d && d->telaCheia)) {
+                    HMONITOR mon = ::MonitorFromWindow(janela, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi{sizeof(MONITORINFO)};
+                    if (mon && ::GetMonitorInfoW(mon, &mi)) {
+                        auto* p = reinterpret_cast<NCCALCSIZE_PARAMS*>(l);
+                        p->rgrc[0] = mi.rcWork;
+                    }
                 }
                 return 0;
             }
@@ -817,15 +1011,49 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
             }
             return 0;
 
-        // Duplo clique no palco abre e fecha a tela cheia, como em todo
-        // reprodutor de vídeo. É onde a mão já está quando dá vontade.
+        // Duplo clique na barra de título maximiza/restaura (preservando a barra
+        // de tarefas); duplo clique SOMENTE na área limpa de vídeo abre/fecha
+        // tela cheia (F11) — nunca em botões da barra superior, modal ou controles
+        // de áudio/ocultar/zoom do quadro.
         case WM_LBUTTONDBLCLK:
             if (d) {
                 const float x = static_cast<float>(GET_X_LPARAM(l));
                 const float y = static_cast<float>(GET_Y_LPARAM(l));
-                if (d->telaAtual == Tela::AoVivo && y > tema::kAlturaTitulo &&
-                    (d->telaCheia || x < d->render.largura() - (d->painelRecolhido ? 64.0f : tema::kLarguraPainelLateral) -
-                                             2 * tema::kEspaco)) {
+                if (!d->telaCheia && y < tema::kAlturaTitulo &&
+                    x < d->render.largura() - 3 * tema::kLarguraBotaoTitulo) {
+                    const bool maximizada = ::IsZoomed(janela);
+                    ::ShowWindow(janela, maximizada ? SW_RESTORE : SW_MAXIMIZE);
+                    return 0;
+                }
+                if (d->modalAberto()) {
+                    d->clique(x, y);
+                    return 0;
+                }
+                const float topoPalco =
+                    d->telaCheia ? 0.0f : tema::kAlturaTitulo + 2 * tema::kEspaco + tema::kAlturaAcoes;
+                // Clique duplo na barra de ações (ex.: botão de áudio) é tratado como clique normal.
+                if (!d->telaCheia && y < topoPalco) {
+                    d->clique(x, y);
+                    return 0;
+                }
+                // Clique duplo em qualquer botão sobre o quadro (mute, ocultar, zoom, expandir)
+                // NÃO pode disparar tela cheia!
+                auto acertaBotaoQuadro = [&]() -> bool {
+                    if (dentro(d->btExpandirQuadro, x, y)) return true;
+                    for (const auto& r : d->btMutarQuadros) if (dentro(r, x, y)) return true;
+                    for (const auto& r : d->btOcultarQuadros) if (dentro(r, x, y)) return true;
+                    for (const auto& r : d->btResetZoomQuadros) if (dentro(r, x, y)) return true;
+                    return false;
+                };
+                if (acertaBotaoQuadro()) {
+                    d->clique(x, y);
+                    return 0;
+                }
+                if (d->telaAtual == Tela::AoVivo && y >= topoPalco &&
+                    (d->telaCheia ||
+                     x < d->render.largura() -
+                             (d->painelRecolhido ? 64.0f : tema::kLarguraPainelLateral) -
+                             2 * tema::kEspaco)) {
                     d->alternarTelaCheia();
                 }
             }
@@ -840,6 +1068,20 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
                 d->mouseX = static_cast<float>(GET_X_LPARAM(l));
                 d->mouseY = static_cast<float>(GET_Y_LPARAM(l));
                 if (d->arrastandoVolume && (w & MK_LBUTTON)) d->ajustarVolumePor(d->mouseX);
+                if (d->arrastandoVolumeStream && (w & MK_LBUTTON)) d->ajustarVolumeStreamPor(d->mouseX);
+                if (d->arrastandoPan && (w & MK_LBUTTON)) {
+                    auto& z = d->zoomsQuadros[d->chavePan];
+                    if (z.zoom > 1.001f) {
+                        const float dx = d->mouseX - d->panInicioMouseX;
+                        const float dy = d->mouseY - d->panInicioMouseY;
+                        const float areaW = d->areaPanAtiva.right - d->areaPanAtiva.left;
+                        const float areaH = d->areaPanAtiva.bottom - d->areaPanAtiva.top;
+                        const float maxX = (std::max)(0.0f, areaW * (z.zoom - 1.0f) * 0.5f);
+                        const float maxY = (std::max)(0.0f, areaH * (z.zoom - 1.0f) * 0.5f);
+                        z.panX = (std::max)(-maxX, (std::min)(maxX, d->panInicioX + dx));
+                        z.panY = (std::max)(-maxY, (std::min)(maxY, d->panInicioY + dy));
+                    }
+                }
 
                 // O Windows só manda WM_MOUSELEAVE para quem pediu, e o pedido
                 // vale uma vez só - por isso é renovado a cada movimento.
@@ -865,7 +1107,17 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
 
                 // Com o modal aberto a roda é dele: rolar o painel atrás de uma
                 // janela modal é rolar o que não dá para ver.
-                if (d->modalAberto()) {
+                if (d->modal == Aplicacao::Interno::Modal::Config) {
+                    const auto& area = d->areaRolavelConfig;
+                    if (x >= area.left - 20 && x <= area.right + 20 && y >= area.top &&
+                        y <= area.bottom) {
+                        const float limite = d->alturaConteudoConfig - (area.bottom - area.top);
+                        d->rolagemConfig -= passos * 48.0f;
+                        if (d->rolagemConfig < 0) d->rolagemConfig = 0;
+                        if (limite > 0 && d->rolagemConfig > limite) d->rolagemConfig = limite;
+                        else if (limite <= 0) d->rolagemConfig = 0;
+                    }
+                } else if (d->modalAberto()) {
                     const auto& area = d->areaRolavelModal;
                     if (x >= area.left - 20 && x <= area.right + 20 && y >= area.top &&
                         y <= area.bottom) {
@@ -878,6 +1130,27 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
                 } else if (x >= d->areaRolavel.left && x <= d->areaRolavel.right &&
                            y >= d->areaRolavel.top && y <= d->areaRolavel.bottom) {
                     d->rolar(passos);
+                } else if (d->telaAtual == Tela::AoVivo) {
+                    // Zoom com a roda do mouse sobre qualquer quadro do palco (1.0x a 4.0x).
+                    for (size_t i = 0; i < d->btQuadros.size() && i < d->chavesQuadros.size(); ++i) {
+                        if (!dentro(d->btQuadros[i], x, y)) continue;
+                        auto& z = d->zoomsQuadros[d->chavesQuadros[i]];
+                        const float fator = (passos > 0) ? 1.15f : (1.0f / 1.15f);
+                        z.zoom = (std::max)(1.0f, (std::min)(4.0f, z.zoom * fator));
+                        if (z.zoom < 1.03f) {
+                            z.zoom = 1.0f;
+                            z.panX = 0.0f;
+                            z.panY = 0.0f;
+                        } else {
+                            const float areaW = d->btQuadros[i].right - d->btQuadros[i].left;
+                            const float areaH = d->btQuadros[i].bottom - d->btQuadros[i].top;
+                            const float maxX = (std::max)(0.0f, areaW * (z.zoom - 1.0f) * 0.5f);
+                            const float maxY = (std::max)(0.0f, areaH * (z.zoom - 1.0f) * 0.5f);
+                            z.panX = (std::max)(-maxX, (std::min)(maxX, z.panX));
+                            z.panY = (std::max)(-maxY, (std::min)(maxY, z.panY));
+                        }
+                        break;
+                    }
                 }
             }
             return 0;
@@ -892,11 +1165,21 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
             return ::DefWindowProcW(janela, msg, w, l);
 
         case WM_LBUTTONUP:
-            if (d && d->arrastandoVolume) {
-                d->arrastandoVolume = false;
-                ::ReleaseCapture();
-                d->config.volume = d->volumeDaChamada;
-                d->config.salvar();
+            if (d) {
+                if (d->arrastandoVolume) {
+                    d->arrastandoVolume = false;
+                    ::ReleaseCapture();
+                    d->config.volume = d->volumeDaChamada;
+                    d->config.salvar();
+                }
+                if (d->arrastandoVolumeStream) {
+                    d->arrastandoVolumeStream = false;
+                    ::ReleaseCapture();
+                }
+                if (d->arrastandoPan) {
+                    d->arrastandoPan = false;
+                    ::ReleaseCapture();
+                }
             }
             return 0;
 
@@ -918,9 +1201,22 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
             return 0;
 
         case WM_GETMINMAXINFO: {
-            auto* info = reinterpret_cast<MINMAXINFO*>(l);
-            info->ptMinTrackSize.x = 980;
-            info->ptMinTrackSize.y = 620;
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(l);
+            mmi->ptMinTrackSize.x = 980;
+            mmi->ptMinTrackSize.y = 620;
+            // Janela WS_POPUP sem WS_CAPTION maximizaria sobre o monitor inteiro
+            // (rcMonitor), escondendo a barra de tarefas como F11. Ajustar para
+            // rcWork preserva a barra de tarefas em qualquer monitor e posição.
+            HMONITOR mon = ::MonitorFromWindow(janela, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{sizeof(MONITORINFO)};
+            if (mon && ::GetMonitorInfoW(mon, &mi)) {
+                mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+                mmi->ptMaxTrackSize.x = mmi->ptMaxSize.x;
+                mmi->ptMaxTrackSize.y = mmi->ptMaxSize.y;
+            }
             return 0;
         }
 
@@ -988,7 +1284,10 @@ bool Aplicacao::iniciar(const std::wstring& titulo, int largura, int altura,
     d_->campoSala.valor = paraW(d_->config.sala);
     d_->campoServidor.valor = paraW(d_->config.servidor);
     d_->qualidadeEscolhida =
-        (d_->config.qualidade >= 0 && d_->config.qualidade < 3) ? d_->config.qualidade : 1;
+        (d_->config.qualidade >= 0 &&
+         d_->config.qualidade < static_cast<int>(std::size(kQualidades)))
+            ? d_->config.qualidade
+            : 4;
     d_->audioLigado = d_->config.audio;
     d_->volumeDaChamada = (d_->config.volume >= 0 && d_->config.volume <= 100) ? d_->config.volume : 100;
     d_->alto.definirVolume(static_cast<float>(d_->volumeDaChamada) / 100.0f);
@@ -1054,8 +1353,9 @@ bool Aplicacao::iniciar(const std::wstring& titulo, int largura, int altura,
     // Sem condicao: o botao de audio decide o que EU mando, nao o que eu ouco.
     // Desligar o proprio microfone do sistema e uma escolha; deixar de ouvir
     // quem esta do outro lado nunca foi pedido por ninguem.
-    d_->audioDec.iniciar();
-    d_->alto.iniciar();
+    if (!d_->alto.iniciar()) {
+        aviso("saida de audio indisponivel no inicio; tentara novamente quando chegar audio");
+    }
 
     ouvintes.aoSaberDoModo = [this](bool sfu) {
         d_->modoSfu.store(sfu);
@@ -1134,6 +1434,7 @@ void Aplicacao::Interno::refazerDispositivo() {
 
     const bool estavaTransmitindo = transmitindo;
     pararEncodeSomente();
+    fecharJanelasCapturadas();
     soltarCamerasDoDispositivo();
 
     {
@@ -1142,6 +1443,7 @@ void Aplicacao::Interno::refazerDispositivo() {
         // Tudo que guarda ponteiro do dispositivo velho some primeiro. Deixar
         // qualquer um vivo faz a recriação falhar por referência pendurada.
         quadroAtual = nullptr;
+        ultimoQuadroTela.Reset();
         {
             std::lock_guard t(travaPrevia);
             quadroPrevia = nullptr;
@@ -1188,6 +1490,8 @@ int Aplicacao::rodar() {
             if (msg.message == WM_QUIT) {
                 d_->pararTransmissao();
                 d_->pararDecodificacao();
+                d_->fecharJanelasCapturadas();
+                d_->hospedeiro.parar();
                 // A camera segue aberta fora do ar, para a previa. Fechar aqui
                 // e o que apaga a luzinha ao sair do programa.
                 d_->soltarCamerasDoDispositivo();
@@ -1241,12 +1545,27 @@ int Aplicacao::rodar() {
         // 60 Hz é o teto do que o olho aproveita numa interface, e o vídeo
         // recebido vem a 30. O resto era desperdício.
         const auto agora = std::chrono::steady_clock::now();
+        // Cadência inteligente da UI: 60Hz quando recebendo vídeo remoto ou
+        // interagindo (arrastando slider/pan); 30Hz quando transmitindo em 60fps
+        // sem vídeo remoto para deixar máxima folga de GPU/CPU ao encoder.
+        bool temRemoto = false;
+        {
+            std::lock_guard t(d_->travaTransmissoes);
+            temRemoto = !d_->transmissoes.empty();
+        }
+        const bool interagindo = d_->arrastandoVolume || d_->arrastandoVolumeStream || d_->arrastandoPan;
+        const int fpsUi = (d_->transmitindo && !temRemoto && !interagindo &&
+                           kQualidades[d_->qualidadeEscolhida].fps >= 60)
+                              ? 30
+                              : 60;
+        const auto intervaloUi = std::chrono::microseconds(1'000'000 / fpsUi);
+
         if (!::IsIconic(d_->janela) && ::IsWindowVisible(d_->janela) &&
-            agora - d_->ultimoDesenho >= std::chrono::microseconds(1'000'000 / 60)) {
+            agora - d_->ultimoDesenho >= intervaloUi) {
             d_->ultimoDesenho = agora;
             d_->desenhar();
         } else {
-            // Sem nada a desenhar, devolve a fatia em vez de girar em falso.
+            // Com timeBeginPeriod(1), 1ms devolve a fatia sem estourar 16.6ms.
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
@@ -1340,23 +1659,95 @@ void Aplicacao::Interno::bombearCaptura() {
         telasExtras[i]->liberarQuadro();
     }
 
+    // Captura janelas selecionadas (sempre no ritmo do alvoFps).
+    if (quadrosJanelas.size() != janelasCapturadas.size()) {
+        quadrosJanelas.resize(janelasCapturadas.size(), nullptr);
+    }
+    bool algumaJanelaAtualizou = false;
+    for (size_t i = 0; i < janelasCapturadas.size(); ++i) {
+        ID3D11Texture2D* tex = janelasCapturadas[i]->capturarQuadro();
+        quadrosJanelas[i] = tex;
+        if (tex) algumaJanelaAtualizou = true;
+    }
+
+    auto publicarPrevia = [&](ID3D11Texture2D* origemTex) {
+        if (!origemTex) return;
+        // Sem cópia de prévia quando a janela está minimizada ou oculta na bandeja.
+        if (::IsIconic(janela) || !::IsWindowVisible(janela)) return;
+        // Em 60fps, a prévia local na UI basta em ~30fps (quem assiste recebe
+        // 60fps reais direto do encoder), cortando cópias GPU pela metade.
+        if (transmitindo && alvoFps >= 60 && modal != Modal::Fonte &&
+            agoraCaptura - ultimaCopiaPrevia < std::chrono::milliseconds(32)) {
+            return;
+        }
+        ultimaCopiaPrevia = agoraCaptura;
+
+        D3D11_TEXTURE2D_DESC origem{};
+        origemTex->GetDesc(&origem);
+
+        if (previaLargura != origem.Width || previaAltura != origem.Height) {
+            for (auto& t : previaTex) t.Reset();
+            {
+                std::lock_guard t(travaPrevia);
+                quadroPrevia = nullptr;
+            }
+            previaLargura = origem.Width;
+            previaAltura = origem.Height;
+        }
+
+        previaAtual = (previaAtual + 1) % kBuffersPrevia;
+        ComPtr<ID3D11Texture2D>& destino = previaTex[previaAtual];
+
+        if (!destino) {
+            D3D11_TEXTURE2D_DESC nova = origem;
+            nova.Usage = D3D11_USAGE_DEFAULT;
+            nova.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            nova.CPUAccessFlags = 0;
+            nova.MiscFlags = 0;
+            nova.MipLevels = 1;
+            nova.ArraySize = 1;
+            tela.dispositivo()->CreateTexture2D(&nova, nullptr, &destino);
+        }
+
+        if (destino) {
+            tela.contexto()->CopyResource(destino.Get(), origemTex);
+            std::lock_guard t(travaPrevia);
+            quadroPrevia = destino.Get();
+        }
+    };
+
+    auto codificarSeTransmitindo = [&](ID3D11Texture2D* texPrincipal) {
+        if (!transmitindo) return;
+        ultimoEncode = agoraCaptura;
+
+        std::vector<ID3D11Texture2D*> entradas;
+        entradas.reserve(2 + telasExtras.size() + quadrosJanelas.size() + camerasAbertas.size());
+        if (telaLigada(monitorEscolhido)) entradas.push_back(texPrincipal);
+        for (auto& copia : copiasExtras) entradas.push_back(copia.Get());
+        for (auto* jtex : quadrosJanelas) entradas.push_back(jtex);
+        for (auto& c : camerasAbertas) {
+            if (c->captura.ativa()) entradas.push_back(c->captura.quadro());
+        }
+
+        if (auto* nv12 = conversor.compor(entradas)) {
+            encoder.codificar(nv12,
+                              std::chrono::duration_cast<std::chrono::microseconds>(
+                                  agoraCaptura.time_since_epoch())
+                                  .count());
+        }
+    };
+
+    bool telaEntregou = false;
     QuadroCapturado quadro;
-    // Prazo curto: a interface não pode ficar esperando a tela mudar, senão
-    // clique e digitação engasgam.
-    switch (tela.proximoQuadro(4, quadro)) {
+    // Timeout 0ms quando transmitindo: nunca desperdiça 4ms bloqueado no DXGI
+    // quando a tela está estática — reutiliza o último quadro na GPU e mantém
+    // cadência exata de 60fps.
+    const uint32_t prazoDxgi = transmitindo ? 0u : 2u;
+    switch (tela.proximoQuadro(prazoDxgi, quadro)) {
         case ResultadoQuadro::Ok: {
+            telaEntregou = true;
             quadrosNoSegundo += 1;
 
-            // A resolução do monitor muda com o programa rodando: jogo que
-            // troca o modo de vídeo, monitor reconectado, a pessoa mexendo nas
-            // configurações de tela.
-            //
-            // O conversor, o encoder e o compositor do cursor foram montados
-            // para o tamanho de antes. O conversor é o que dá para ver: ele lê
-            // uma área maior do que a textura agora tem. Remontar é o único
-            // caminho, e não pode ser feito daqui - pararEncodeSomente pega a
-            // mesma trava que esta função já está segurando. Fica anotado, e o
-            // laço principal refaz antes da próxima passada.
             if (quadro.largura != larguraMontada || quadro.altura != alturaMontada) {
                 if (larguraMontada != 0) {
                     info("a captura mudou de {}x{} para {}x{}; refazendo o video",
@@ -1365,14 +1756,9 @@ void Aplicacao::Interno::bombearCaptura() {
                 }
                 larguraMontada = quadro.largura;
                 alturaMontada = quadro.altura;
-
-                // O compositor do cursor tem o tamanho velho gravado nele.
                 cursorPronto = false;
             }
 
-            // O cursor entra aqui, antes de qualquer outra coisa: assim ele
-            // aparece tanto na prévia quanto no que é transmitido, e ninguém
-            // precisa se perguntar por que a seta some do outro lado.
             if (!cursorPronto) {
                 const auto& m = tela.monitor();
                 cursorPronto = cursor.iniciar(tela.dispositivo(), tela.contexto(),
@@ -1384,74 +1770,40 @@ void Aplicacao::Interno::bombearCaptura() {
                                                        quadro.cursorX, quadro.cursorY)
                                        : quadro.textura;
 
-            // Publica a cópia para a interface desenhar. Rodízio de dois pelo
-            // mesmo motivo do vídeo recebido: aquele em que se escreve nunca é
-            // o que está sendo lido.
-            if (quadroAtual) {
-                D3D11_TEXTURE2D_DESC origem{};
-                quadroAtual->GetDesc(&origem);
-
-                if (previaLargura != origem.Width || previaAltura != origem.Height) {
-                    for (auto& t : previaTex) t.Reset();
-                    {
-                        std::lock_guard t(travaPrevia);
-                        quadroPrevia = nullptr;
+            // Guarda cópia reutilizada na GPU do último quadro válido da tela
+            // para sustentar cadência constante de 60fps mesmo em quadros estáticos.
+            if (transmitindo && telaLigada(monitorEscolhido) && quadroAtual) {
+                D3D11_TEXTURE2D_DESC orig{};
+                quadroAtual->GetDesc(&orig);
+                if (ultimoQuadroTela) {
+                    D3D11_TEXTURE2D_DESC cur{};
+                    ultimoQuadroTela->GetDesc(&cur);
+                    if (cur.Width != orig.Width || cur.Height != orig.Height) {
+                        ultimoQuadroTela.Reset();
                     }
-                    previaLargura = origem.Width;
-                    previaAltura = origem.Height;
                 }
-
-                previaAtual = (previaAtual + 1) % kBuffersPrevia;
-                ComPtr<ID3D11Texture2D>& destino = previaTex[previaAtual];
-
-                if (!destino) {
-                    D3D11_TEXTURE2D_DESC nova = origem;
+                if (!ultimoQuadroTela) {
+                    D3D11_TEXTURE2D_DESC nova = orig;
                     nova.Usage = D3D11_USAGE_DEFAULT;
-                    nova.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    nova.BindFlags = 0;
                     nova.CPUAccessFlags = 0;
                     nova.MiscFlags = 0;
                     nova.MipLevels = 1;
                     nova.ArraySize = 1;
-                    tela.dispositivo()->CreateTexture2D(&nova, nullptr, &destino);
+                    tela.dispositivo()->CreateTexture2D(&nova, nullptr, &ultimoQuadroTela);
                 }
-
-                if (destino) {
-                    tela.contexto()->CopyResource(destino.Get(), quadroAtual);
-                    std::lock_guard t(travaPrevia);
-                    quadroPrevia = destino.Get();
+                if (ultimoQuadroTela) {
+                    tela.contexto()->CopyResource(ultimoQuadroTela.Get(), quadroAtual);
                 }
             }
 
-            if (transmitindo) {
-                // Sem segundo limitador: a função inteira já entra no ritmo do
-                // fps escolhido. Limitar de novo aqui, com o mesmo intervalo,
-                // só faria perder um quadro sim outro não por arredondamento.
-                ultimoEncode = agoraCaptura;
-
-                // Tudo que entra no quadro, na ordem em que a composição foi
-                // montada: a tela principal, as extras e a câmera por último.
-                //
-                // A câmera e as telas extras podem estar nulas: elas entregam
-                // no ritmo delas, e uma entrada nula é pulada em vez de abrir
-                // buraco preto. O resto do quadro sai igual.
-                // A ORDEM tem de ser exatamente a que o comecarTransmissao usou
-                // para montar os pedaços: tela principal (se ligada), telas
-                // extras, câmeras.
-                std::vector<ID3D11Texture2D*> entradas;
-                entradas.reserve(2 + telasExtras.size() + camerasAbertas.size());
-                if (telaLigada(monitorEscolhido)) entradas.push_back(quadroAtual);
-                for (auto& copia : copiasExtras) entradas.push_back(copia.Get());
-                for (auto& c : camerasAbertas) {
-                    if (c->captura.ativa()) entradas.push_back(c->captura.quadro());
-                }
-
-                if (auto* nv12 = conversor.compor(entradas)) {
-                    encoder.codificar(nv12,
-                                      std::chrono::duration_cast<std::chrono::microseconds>(
-                                          agoraCaptura.time_since_epoch())
-                                          .count());
-                }
+            if (telaLigada(monitorEscolhido) || janelasCapturadas.empty()) {
+                publicarPrevia(quadroAtual);
+            } else if (!quadrosJanelas.empty() && quadrosJanelas[0]) {
+                publicarPrevia(quadrosJanelas[0]);
             }
+
+            codificarSeTransmitindo(quadroAtual);
             break;
         }
         case ResultadoQuadro::PrecisaReiniciar:
@@ -1459,6 +1811,19 @@ void Aplicacao::Interno::bombearCaptura() {
             break;
         default:
             break;
+    }
+
+    // Se a duplicação não teve mudança neste instante (tela parada ou
+    // transmitindo apenas janelas/câmeras), sustenta cadência exata do preset
+    // usando o último quadro da GPU (zero bloqueio).
+    if (!telaEntregou &&
+        (algumaJanelaAtualizou ||
+         (transmitindo && (!telaLigada(monitorEscolhido) || ultimoQuadroTela != nullptr)))) {
+        if (transmitindo || algumaJanelaAtualizou) quadrosNoSegundo += 1;
+        if (!telaLigada(monitorEscolhido) && !quadrosJanelas.empty() && quadrosJanelas[0]) {
+            publicarPrevia(quadrosJanelas[0]);
+        }
+        codificarSeTransmitindo(ultimoQuadroTela.Get());
     }
 
     if (audioLigado && chamadasAudio.load() > 0) {
@@ -1515,9 +1880,10 @@ bool Aplicacao::Interno::comecarTransmissao() {
 
     const Qualidade& q = kQualidades[qualidadeEscolhida];
 
-    // Telas extras abrem ANTES da conta do tamanho: é o tamanho delas que entra
-    // na soma.
+    // Telas extras e janelas individuais abrem ANTES da conta do tamanho: é o
+    // tamanho delas que entra na soma.
     abrirTelasExtras();
+    abrirJanelasCapturadas();
 
     // Uma entrada por imagem que vai no quadro, na ordem em que serão
     // compostas e na MESMA ordem em que bombearCaptura vai entregá-las.
@@ -1537,6 +1903,10 @@ bool Aplicacao::Interno::comecarTransmissao() {
         if (!extra->capturando()) continue;
         const auto& e = extra->monitor();
         fontes.push_back({static_cast<double>(e.largura), static_cast<double>(e.altura), e.graus});
+    }
+    for (const auto& j : janelasCapturadas) {
+        if (!j->ativa() || j->largura() == 0 || j->altura() == 0) continue;
+        fontes.push_back({static_cast<double>(j->largura()), static_cast<double>(j->altura()), 0});
     }
 
     const size_t quantasTelas = fontes.size();
@@ -1596,6 +1966,9 @@ bool Aplicacao::Interno::comecarTransmissao() {
     if (principalLigada) {
         entradaL = tela.monitor().larguraFisica();
         entradaA = tela.monitor().alturaFisica();
+    } else if (!janelasCapturadas.empty() && janelasCapturadas.front()->largura() > 0) {
+        entradaL = janelasCapturadas.front()->largura();
+        entradaA = janelasCapturadas.front()->altura();
     } else if (!camerasNoQuadro.empty()) {
         entradaL = camerasNoQuadro.front()->captura.largura();
         entradaA = camerasNoQuadro.front()->captura.altura();
@@ -1666,6 +2039,115 @@ bool Aplicacao::Interno::comecarTransmissao() {
 // Ficava tudo dentro do comecarTransmissao. Separar foi o que permitiu o
 // caminho de "só a câmera" existir sem repetir noventa linhas nem encher a
 // função de casos especiais.
+void Aplicacao::Interno::pararAudioSomente() {
+    audio.parar();
+    enviandoAudio.store(false);
+    if (threadAudio.joinable()) threadAudio.join();
+    audioEnc.parar();
+    filaAudio.limpar();
+}
+
+void Aplicacao::Interno::iniciarAudioSomente() {
+    pararAudioSomente();
+    erroAudio.clear();
+    if (!audioLigado) return;
+
+    uint32_t pidAudioAlvo = 0;
+    bool incluirApenasAudio = false;
+
+    if (config.modoWhitelistAudio && !config.appAudioUnico.empty()) {
+        const uint32_t candidato = acharRaizParaExcluir({config.appAudioUnico});
+        if (candidato != 0 && !ehProcessoGreenLabs(candidato)) {
+            pidAudioAlvo = candidato;
+            incluirApenasAudio = true;
+            info("audio: modo 1 programa ({}) -> pid {}", config.appAudioUnico, pidAudioAlvo);
+        } else if (candidato != 0) {
+            gl::aviso("audio: bloqueando captura de processo GreenLabs ({}, pid {})",
+                      config.appAudioUnico, candidato);
+        }
+    } else if (telasLigadas.empty() && janelasCapturadas.size() == 1 && !config.modoWhitelistAudio) {
+        DWORD winPid = 0;
+        ::GetWindowThreadProcessId(janelasCapturadas[0]->janela(), &winPid);
+        if (winPid != 0 && !ehProcessoGreenLabs(static_cast<uint32_t>(winPid))) {
+            pidAudioAlvo = static_cast<uint32_t>(winPid);
+            incluirApenasAudio = true;
+            info("audio: modo janela unica -> capturando apenas arvore do pid {}", pidAudioAlvo);
+        } else if (winPid != 0) {
+            gl::aviso("audio: janela capturada pertence ao GreenLabs (pid {}); nao incluir audio dela",
+                      winPid);
+        }
+    }
+
+    const bool encOk = audioEnc.iniciar();
+    if (!encOk) {
+        erroAudio = L"Falha ao iniciar áudio";
+        erro("audio: falha ao iniciar AudioEncoder");
+        return;
+    }
+    filaAudio.limpar();
+
+    auto consumidorAudio = [this](const float* pcm, uint32_t quadros) {
+        const auto t0 = std::chrono::steady_clock::now();
+
+        audioEnc.acumular(pcm, quadros);
+
+        const int64_t agora = std::chrono::duration_cast<std::chrono::microseconds>(
+                                  t0.time_since_epoch())
+                                  .count();
+
+        for (;;) {
+            const auto& pacote = audioEnc.proximo();
+            if (pacote.empty()) break;
+            filaAudio.enfileirar(pacote.data(), pacote.size(), agora);
+        }
+
+        const auto gasto = std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+        somaAudioUs.fetch_add(gasto, std::memory_order_relaxed);
+        chamadasAudio.fetch_add(1, std::memory_order_relaxed);
+        if (gasto > picoAudioUs.load(std::memory_order_relaxed)) {
+            picoAudioUs.store(gasto, std::memory_order_relaxed);
+        }
+    };
+
+    bool capOk = false;
+    if (incluirApenasAudio && pidAudioAlvo != 0) {
+        capOk = audio.iniciarIncluindo(pidAudioAlvo, std::move(consumidorAudio));
+    } else {
+        std::vector<std::wstring> excluidosW;
+        if (config.excluirApps) {
+            excluidosW.reserve(config.appsExcluidos.size());
+            for (const auto& app : config.appsExcluidos) {
+                if (!app.empty()) excluidosW.push_back(paraW(app));
+            }
+        }
+        // AudioCapture::iniciarExcluindo bloqueia incondicionalmente qualquer processo
+        // GreenLabs alem de todos os aplicativos em excluidosW.
+        capOk = audio.iniciarExcluindo(excluidosW, std::move(consumidorAudio));
+    }
+
+    if (!capOk) {
+        erroAudio = paraW(audio.ultimoErro());
+        if (erroAudio.empty()) erroAudio = L"Falha na captura de áudio";
+        erro("audio: captura falhou ao iniciar: {}", audio.ultimoErro());
+    } else {
+        enviandoAudio.store(true);
+        threadAudio = std::thread([this] { lacoEnvioAudio(); });
+    }
+}
+
+void Aplicacao::Interno::alternarAudioAoVivo() {
+    audioLigado = !audioLigado;
+    config.audio = audioLigado;
+    config.salvar();
+    if (transmitindo) {
+        if (audioLigado) iniciarAudioSomente();
+        else pararAudioSomente();
+    }
+    mostrarToast(audioLigado ? L"Som da transmissão ativado" : L"Som da transmissão desativado");
+}
+
 bool Aplicacao::Interno::montarEncoder(uint32_t largura, uint32_t altura, const Qualidade& q) {
     ConfigEncoder cfg;
     cfg.largura = largura;
@@ -1677,63 +2159,12 @@ bool Aplicacao::Interno::montarEncoder(uint32_t largura, uint32_t altura, const 
                          [this](const PacoteCodificado& pacote) {
                              enviarQuadroParaTodos(pacote);
                          })) {
-        aviso = L"Não foi possível iniciar o encoder H.264.";
+        aviso = L"Não foi possível iniciar o encoder de vídeo.";
         return false;
     }
     encoder.pedirQuadroChave();
 
-    // Áudio: tudo menos o Discord.
-    const uint32_t excluir = acharRaizParaExcluir(
-        {"discord", "discordptb", "discordcanary", "discorddevelopment"});
-    // O som do sistema, sem o Discord, vira Opus e sai junto do video. Roda em
-    // thread de tempo real: nada de alocar nem travar aqui - o codificador
-    // reaproveita os proprios buffers justamente por isso.
-    if (audioLigado) audioEnc.iniciar();
-    if (audioLigado) {
-        filaAudio.limpar();
-        audio.iniciar(excluir, [this](const float* pcm, uint32_t quadros) {
-            const auto t0 = std::chrono::steady_clock::now();
-
-            // Drena TODOS os quadros fechados, não só um.
-            //
-            // O WASAPI não entrega em fatias de 20 ms: numa volta ele pode
-            // trazer 40 ou 60. Emitindo um pacote por chamada, o resto ficava
-            // acumulado e a captura ia ficando para trás um quadro por vez, até
-            // o acumulador estourar e descartar tudo de uma vez. Era isso o
-            // "está perdendo áudio quando manda", e piorava justamente sob
-            // carga - que é quando se está transmitindo vídeo.
-            audioEnc.acumular(pcm, quadros);
-
-            const int64_t agora = std::chrono::duration_cast<std::chrono::microseconds>(
-                                      t0.time_since_epoch())
-                                      .count();
-
-            for (;;) {
-                const auto& pacote = audioEnc.proximo();
-                if (pacote.empty()) break;
-
-                // Só copiar para o anel e publicar o índice. Enviar daqui -
-                // SRTP mais socket - é trabalho pesado numa thread de tempo
-                // real, e era o que fazia a captura engasgar. Quem envia é a
-                // threadAudio, que existe para isso.
-                filaAudio.enfileirar(pacote.data(), pacote.size(), agora);
-            }
-
-            const auto gasto = std::chrono::duration_cast<std::chrono::microseconds>(
-                                   std::chrono::steady_clock::now() - t0)
-                                   .count();
-            somaAudioUs.fetch_add(gasto, std::memory_order_relaxed);
-            chamadasAudio.fetch_add(1, std::memory_order_relaxed);
-            if (gasto > picoAudioUs.load(std::memory_order_relaxed)) {
-                picoAudioUs.store(gasto, std::memory_order_relaxed);
-            }
-        });
-
-        // A thread que realmente envia. Ela existia e nunca era iniciada: o
-        // anel inteiro era código morto e o áudio saía da thread de tempo real.
-        enviandoAudio.store(true);
-        threadAudio = std::thread([this] { lacoEnvioAudio(); });
-    }
+    iniciarAudioSomente();
 
     // Quem já está na sala precisa receber a oferta agora; quem chegar depois
     // recebe no aoChegarAlguem.
@@ -1772,6 +2203,7 @@ void Aplicacao::Interno::pararTransmissao() {
 
     encoder.parar();
     audioEnc.parar();
+    fecharJanelasCapturadas();
     // As duas listas TAMBEM: elas guardam shared_ptr das conexoes, entao
     // limpar so o mapa deixava tudo vivo por causa delas - o servidor nunca via
     // a transmissao terminar. Foi efeito do cache que eu criei para tirar o
@@ -1852,6 +2284,7 @@ void Aplicacao::Interno::pararEncodeSomente() {
     std::lock_guard travaTela(travaCaptura);
     encoder.parar();
     audioEnc.parar();
+    fecharJanelasCapturadas();
     filaAudio.limpar();
     transmitindo = false;
 }
@@ -1969,7 +2402,7 @@ void Aplicacao::Interno::conectar() {
     config.audio = audioLigado;
     config.volume = volumeDaChamada;
     config.monitor = monitorEscolhido;
-    config.lembrarServidor(servidor);
+    config.lembrarServidor(servidor, config.sala, config.nome);
     config.salvar();
 
     // Conexões da sessão anterior não valem nada aqui, e uma delas atrapalha
@@ -1983,7 +2416,8 @@ void Aplicacao::Interno::conectar() {
         conexoes.clear();
     }
 
-    if (!sinal.entrar(servidor, paraUtf8(campoSala.valor), paraUtf8(campoNome.valor))) {
+    if (!sinal.entrar(servidor, paraUtf8(campoSala.valor), paraUtf8(campoNome.valor),
+                      paraUtf8(campoSenha.valor))) {
         aviso = L"Não foi possível conectar. Confira o endereço e se o servidor está no ar.";
         return;
     }
@@ -2042,14 +2476,55 @@ std::shared_ptr<ConexaoPar> Aplicacao::Interno::abrirMidiaPara(const std::string
     // Quando o outro lado pede quadro-chave, quem produz é o encoder.
     conexao->aoPedirChave([this] { encoder.pedirQuadroChave(); });
 
-    // Vídeo que chega. O decodificador é um só para a sala inteira: com o
-    // servidor retransmitindo, quem transmite por vez é uma pessoa, e abrir um
-    // decodificador por conexão gastaria GPU à toa.
-    conexao->aoReceberAudio([this](const std::byte* dados, size_t tamanho) {
-        if (!audioDec.ativo() || !alto.ativo()) return;
+    conexao->aoReceberAudio([this](const std::byte* dados, size_t tamanho,
+                                   const std::string& faixaId) {
+        if (!dados || tamanho == 0) return;
 
-        const auto& pcm = audioDec.decodificar(reinterpret_cast<const uint8_t*>(dados), tamanho);
-        if (!pcm.empty()) alto.enfileirar(pcm.data(), static_cast<uint32_t>(pcm.size() / 2));
+        // Nunca reproduzir de volta o nosso próprio áudio caso o servidor/SFU
+        // reencaminhe nossa faixa local.
+        if (faixaId == "greenlabs-tela" || faixaId == "greenlabs-som") return;
+        if (!meuId.empty() && meuId.size() >= 8) {
+            const std::string meuPrefixo = "greenlabs-" + meuId.substr(0, 8);
+            if (faixaId.rfind(meuPrefixo, 0) == 0) return;
+        }
+
+        // Se a saída de áudio não estava disponível no arranque (ex.: fone
+        // desconectado), tenta recuperar a cada 3 segundos.
+        if (!alto.ativo()) {
+            const auto agora = std::chrono::steady_clock::now();
+            if (agora - ultimaTentativaAlto >= std::chrono::seconds(3)) {
+                ultimaTentativaAlto = agora;
+                alto.iniciar();
+            }
+            if (!alto.ativo()) return;
+        }
+
+        const std::string chaveDono = chaveDonoDaFaixa(faixaId);
+        std::lock_guard t(travaAudioDec);
+        if (streamsMutadas.count(chaveDono) > 0) return;
+        auto itVol = volumesStreams.find(chaveDono);
+        const int volPct = (itVol == volumesStreams.end()) ? 100 : itVol->second;
+        if (volPct <= 0) return;
+
+        auto& dec = audioDecodificadores[faixaId];
+        if (!dec) {
+            dec = std::make_unique<AudioDecoder>();
+            if (!dec->iniciar()) {
+                dec.reset();
+                return;
+            }
+        }
+        const auto& pcm = dec->decodificar(reinterpret_cast<const uint8_t*>(dados), tamanho);
+        if (!pcm.empty()) {
+            if (volPct < 100) {
+                const float ganho = static_cast<float>(volPct) / 100.0f;
+                pcmEscalado.resize(pcm.size());
+                for (size_t i = 0; i < pcm.size(); ++i) pcmEscalado[i] = pcm[i] * ganho;
+                alto.enfileirar(pcmEscalado.data(), static_cast<uint32_t>(pcmEscalado.size() / 2));
+            } else {
+                alto.enfileirar(pcm.data(), static_cast<uint32_t>(pcm.size() / 2));
+            }
+        }
     });
 
     conexao->aoReceberVideo([this, peerId](const std::byte* dados, size_t tamanho,
@@ -2405,6 +2880,12 @@ Campo* Aplicacao::Interno::campoFocado() {
     if (campoNome.focado) return &campoNome;
     if (campoServidor.focado) return &campoServidor;
     if (campoSala.focado) return &campoSala;
+    if (campoSenha.focado) return &campoSenha;
+    if (campoNovoApp.focado) return &campoNovoApp;
+    if (campoNovoServidor.focado) return &campoNovoServidor;
+    if (campoNovaSala.focado) return &campoNovaSala;
+    if (campoNovoApelido.focado) return &campoNovoApelido;
+    if (campoPortaHospedar.focado) return &campoPortaHospedar;
     return nullptr;
 }
 
@@ -2477,9 +2958,7 @@ void Aplicacao::Interno::trocarPrincipal(int novo) {
     // trocar de monitor derrubava a chamada inteira e a
     // renegociacao seguinte falhava.
     pararEncodeSomente();
-
-    // A câmera guarda texturas do dispositivo D3D atual, e trocar
-    // de monitor cria outro. Ela volta logo abaixo, no novo.
+    fecharJanelasCapturadas();
     soltarCamerasDoDispositivo();
 
     // O renderizador vive no dispositivo D3D11 da captura. Trocar de
@@ -2500,6 +2979,7 @@ void Aplicacao::Interno::trocarPrincipal(int novo) {
             tela.liberarQuadro();
             quadroAtual = nullptr;
         }
+        ultimoQuadroTela.Reset();
         {
             std::lock_guard t(travaPrevia);
             quadroPrevia = nullptr;
@@ -2555,6 +3035,10 @@ void Aplicacao::Interno::clique(float x, float y) {
         for (size_t i = 0; i < btAbasConfig.size(); ++i) {
             if (dentro(btAbasConfig[i], x, y)) {
                 abaConfig = static_cast<int>(i);
+                rolagemConfig = 0;
+                avisoConfig.clear();
+                if (abaConfig == 1) appsRodando = listarAppsEmExecucao();
+                if (abaConfig == 3) hospedeiro.atualizarDisponibilidade();
                 return;
             }
         }
@@ -2563,22 +3047,26 @@ void Aplicacao::Interno::clique(float x, float y) {
                 campo->focado = dentro(campo->area, x, y);
                 if (!campo->focado) campo->tudoSelecionado = false;
             }
+            campoNovoApp.focado = false;
+            campoNovoServidor.focado = campoNovaSala.focado = campoNovoApelido.focado = false;
+            campoPortaHospedar.focado = false;
             if (dentro(btSalvarPadrao, x, y)) {
                 config.nome = paraUtf8(campoNome.valor);
                 config.servidor = paraUtf8(campoServidor.valor);
                 config.sala = paraUtf8(campoSala.valor);
-                config.lembrarServidor(config.servidor);
+                config.lembrarServidor(config.servidor, config.sala, config.nome);
                 config.salvar();
                 avisoConfig = L"Salvo. É o que vai abrir da próxima vez.";
                 return;
             }
             if (dentro(btRestaurar, x, y)) {
-                // Só as preferências. Não mexe em quem está na sala nem derruba
-                // a chamada: restaurar o que se digita não é sair de onde se
-                // está.
                 const Config limpo;
                 config.qualidade = limpo.qualidade;
                 config.audio = limpo.audio;
+                config.excluirApps = limpo.excluirApps;
+                config.modoWhitelistAudio = limpo.modoWhitelistAudio;
+                config.appAudioUnico.clear();
+                config.appsExcluidos = limpo.appsExcluidos;
                 config.volume = limpo.volume;
                 config.telas = {0};
                 config.cameras.clear();
@@ -2589,31 +3077,267 @@ void Aplicacao::Interno::clique(float x, float y) {
                 volumeDaChamada = config.volume;
                 alto.definirVolume(static_cast<float>(volumeDaChamada) / 100.0f);
                 telasLigadas = config.telas;
+                janelasLigadas.clear();
                 aplicarCameras({});
                 avisoConfig = L"Preferências restauradas.";
                 return;
             }
             return;
         }
-        if (abaConfig == 2) {
+        if (abaConfig == 1) {
+            campoNovoApp.focado = dentro(campoNovoApp.area, x, y);
+            if (!campoNovoApp.focado) campoNovoApp.tudoSelecionado = false;
+            campoNome.focado = campoServidor.focado = campoSala.focado = false;
+            campoNovoServidor.focado = campoNovaSala.focado = campoNovoApelido.focado = false;
+            campoPortaHospedar.focado = false;
+
+            if (dentro(btModoBlacklist, x, y)) {
+                audioLigado = true;
+                config.audio = true;
+                config.excluirApps = true;
+                config.modoWhitelistAudio = false;
+                config.salvar();
+                if (transmitindo) iniciarAudioSomente();
+                avisoConfig = L"Som configurado: tudo, menos o Discord.";
+                return;
+            }
+            if (dentro(btModoWhitelist, x, y)) {
+                audioLigado = true;
+                config.audio = true;
+                config.excluirApps = true;
+                config.modoWhitelistAudio = true;
+                if (config.appAudioUnico.empty() && !appsRodando.empty()) {
+                    config.appAudioUnico = appsRodando[0];
+                }
+                config.salvar();
+                if (transmitindo) iniciarAudioSomente();
+                avisoConfig = L"Escolha abaixo o programa que quer transmitir o som.";
+                return;
+            }
+            if (dentro(btModoSemSom, x, y)) {
+                audioLigado = false;
+                config.audio = false;
+                config.salvar();
+                if (transmitindo) pararAudioSomente();
+                avisoConfig = L"Som da transmissão desligado.";
+                return;
+            }
+            if (dentro(btAtualizarApps, x, y)) {
+                appsRodando = listarAppsEmExecucao();
+                avisoConfig = L"Lista de programas atualizada.";
+                return;
+            }
+            for (size_t i = 0; i < btAppsRodando.size() && i < appsRodando.size(); ++i) {
+                if (dentro(btAppsRodando[i], x, y)) {
+                    const std::string& app = appsRodando[i];
+                    if (config.modoWhitelistAudio) {
+                        config.appAudioUnico = app;
+                        audioLigado = true;
+                        config.audio = true;
+                        config.salvar();
+                        if (transmitindo) iniciarAudioSomente();
+                        avisoConfig = L"Som: só " + nomeAmigavelApp(app);
+                    } else {
+                        auto it = std::find(config.appsExcluidos.begin(), config.appsExcluidos.end(), app);
+                        if (it != config.appsExcluidos.end()) {
+                            config.appsExcluidos.erase(it);
+                            avisoConfig = L"Removido: " + nomeAmigavelApp(app);
+                        } else {
+                            config.appsExcluidos.push_back(app);
+                            avisoConfig = L"Não entra no som: " + nomeAmigavelApp(app);
+                        }
+                        config.salvar();
+                        if (transmitindo && audioLigado) iniciarAudioSomente();
+                    }
+                    return;
+                }
+            }
+            if (dentro(btAdicionarApp, x, y)) {
+                std::string novo = paraUtf8(campoNovoApp.valor);
+                std::string limpo;
+                for (char ch : novo) {
+                    if (ch != ' ' && ch != '\t') {
+                        limpo.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+                    }
+                }
+                if (limpo.size() > 4 && limpo.compare(limpo.size() - 4, 4, ".exe") == 0) {
+                    limpo.resize(limpo.size() - 4);
+                }
+                if (!limpo.empty()) {
+                    if (config.modoWhitelistAudio) {
+                        config.appAudioUnico = limpo;
+                        audioLigado = true;
+                        config.audio = true;
+                        config.salvar();
+                        if (transmitindo) iniciarAudioSomente();
+                        avisoConfig = L"Som: só " + nomeAmigavelApp(limpo);
+                    } else if (std::find(config.appsExcluidos.begin(), config.appsExcluidos.end(), limpo) ==
+                               config.appsExcluidos.end()) {
+                        config.appsExcluidos.push_back(limpo);
+                        config.salvar();
+                        if (transmitindo && audioLigado) iniciarAudioSomente();
+                        avisoConfig = L"Adicionado: " + nomeAmigavelApp(limpo);
+                    }
+                    campoNovoApp.valor.clear();
+                }
+                return;
+            }
+            if (dentro(btRestaurarApps, x, y)) {
+                const Config padrao;
+                audioLigado = true;
+                config.audio = true;
+                config.excluirApps = true;
+                config.modoWhitelistAudio = false;
+                config.appAudioUnico.clear();
+                config.appsExcluidos = padrao.appsExcluidos;
+                config.salvar();
+                if (transmitindo) iniciarAudioSomente();
+                avisoConfig = L"Restaurado para o padrão (tudo, menos Discord).";
+                return;
+            }
+            for (size_t i = 0; i < btRemoverAppExcluido.size() && i < config.appsExcluidos.size(); ++i) {
+                if (dentro(btRemoverAppExcluido[i], x, y)) {
+                    config.appsExcluidos.erase(config.appsExcluidos.begin() + static_cast<long>(i));
+                    config.salvar();
+                    if (transmitindo && audioLigado && !config.modoWhitelistAudio) iniciarAudioSomente();
+                    return;
+                }
+            }
+            return;
+        }
+        if (abaConfig == 3) {
+            // Aba Hospedar (servidor local + túnel público)
+            campoNome.focado = campoServidor.focado = campoSala.focado = campoNovoApp.focado = false;
+            campoNovoServidor.focado = campoNovaSala.focado = campoNovoApelido.focado = false;
+            campoPortaHospedar.focado = dentro(campoPortaHospedar.area, x, y);
+            if (!campoPortaHospedar.focado) campoPortaHospedar.tudoSelecionado = false;
+
+            const auto est = hospedeiro.estado();
+            if (dentro(btHospedarTunel, x, y)) {
+                hospedarTunel = !hospedarTunel;
+                return;
+            }
+            if (dentro(btHospedarBaixarTunel, x, y) && !est.baixandoTunel) {
+                hospedeiro.baixarCloudflaredAsync();
+                avisoConfig = L"Baixando túnel público em segundo plano...";
+                return;
+            }
+            if (dentro(btHospedarIniciar, x, y)) {
+                if (est.servidorRodando) {
+                    hospedeiro.parar();
+                    avisoConfig = L"Servidor local parado.";
+                } else {
+                    int porta = 25640;
+                    try { porta = std::stoi(paraUtf8(campoPortaHospedar.valor)); } catch (...) {}
+                    if (porta < 1024 || porta > 65535) porta = 25640;
+                    if (hospedeiro.iniciar(porta, true, hospedarTunel)) {
+                        avisoConfig = hospedarTunel
+                            ? L"Servidor iniciado! Aguardando link público..."
+                            : L"Servidor local iniciado!";
+                    } else {
+                        avisoConfig = paraW(hospedeiro.estado().erro);
+                    }
+                }
+                return;
+            }
+            auto usarEnderecoHospedado = [&](const std::string& end) {
+                if (end.empty()) return;
+                campoServidor.valor = paraW(end);
+                config.servidor = end;
+                config.lembrarServidor(end, config.sala, config.nome);
+                config.salvar();
+                fecharModal();
+                conectar();
+            };
+            if (!est.linkPublico.empty() && dentro(btCopiarLinkPub, x, y)) {
+                copiarTexto(paraW(est.linkPublico), L"Link público copiado!");
+                return;
+            }
+            if (!est.linkPublico.empty() && dentro(btUsarLinkPub, x, y)) {
+                usarEnderecoHospedado(est.linkPublico);
+                return;
+            }
+            if (!est.ipLocal.empty() && dentro(btCopiarIpLocal, x, y)) {
+                copiarTexto(paraW(est.ipLocal), L"Endereço local copiado!");
+                return;
+            }
+            if (!est.ipLocal.empty() && dentro(btUsarIpLocal, x, y)) {
+                usarEnderecoHospedado(est.ipLocal);
+                return;
+            }
+            if (!est.ipVpn.empty() && dentro(btCopiarIpVpn, x, y)) {
+                copiarTexto(paraW(est.ipVpn), L"Endereço VPN copiado!");
+                return;
+            }
+            if (!est.ipVpn.empty() && dentro(btUsarIpVpn, x, y)) {
+                usarEnderecoHospedado(est.ipVpn);
+                return;
+            }
+            return;
+        }
+        if (abaConfig == 4) {
             if (dentro(btLimparLog, x, y)) {
                 avisoConfig = limparLog() ? L"Logs apagados." : L"Não foi possível limpar o log.";
             }
             return;
         }
-        for (size_t i = 0; i < btRemoverServidor.size() && i < config.servidores.size(); ++i) {
+        // abaConfig == 2 (Servidores)
+        campoNome.focado = campoServidor.focado = campoSala.focado = campoNovoApp.focado = false;
+        campoPortaHospedar.focado = false;
+        for (Campo* campo : {&campoNovoServidor, &campoNovaSala, &campoNovoApelido}) {
+            campo->focado = dentro(campo->area, x, y);
+            if (!campo->focado) campo->tudoSelecionado = false;
+        }
+        if (dentro(btAdicionarServidor, x, y)) {
+            const std::string end = paraUtf8(campoNovoServidor.valor);
+            if (!end.empty()) {
+                const std::string salaNova = campoNovaSala.valor.empty() ? "call1" : paraUtf8(campoNovaSala.valor);
+                const std::string apelidoNovo = paraUtf8(campoNovoApelido.valor);
+                config.lembrarServidor(end, salaNova, apelidoNovo);
+                config.salvar();
+                campoNovoServidor.valor.clear();
+                campoNovaSala.valor = L"call1";
+                campoNovoApelido.valor.clear();
+                avisoConfig = L"Servidor adicionado.";
+            }
+            return;
+        }
+        for (size_t i = 0; i < btFavoritarServidor.size() && i < config.servidoresSalvos.size(); ++i) {
+            if (dentro(btFavoritarServidor[i], x, y)) {
+                config.definirServidorPadrao(i);
+                config.salvar();
+                if (config.servidoresSalvos[i].padrao) {
+                    campoServidor.valor = paraW(config.servidoresSalvos[i].endereco);
+                    campoSala.valor = paraW(config.servidoresSalvos[i].sala);
+                    if (!config.servidoresSalvos[i].apelido.empty()) {
+                        campoNome.valor = paraW(config.servidoresSalvos[i].apelido);
+                    }
+                    avisoConfig = L"Definido como servidor padrão.";
+                }
+                return;
+            }
+        }
+        for (size_t i = 0; i < btRemoverServidor.size() && i < config.servidoresSalvos.size(); ++i) {
             if (dentro(btRemoverServidor[i], x, y)) {
-                config.servidores.erase(config.servidores.begin() + static_cast<long>(i));
+                const std::string remEnd = config.servidoresSalvos[i].endereco;
+                config.servidoresSalvos.erase(config.servidoresSalvos.begin() + static_cast<long>(i));
+                std::erase(config.servidores, remEnd);
                 config.salvar();
                 return;
             }
         }
-        for (size_t i = 0; i < btServidoresConfig.size() && i < config.servidores.size(); ++i) {
+        for (size_t i = 0; i < btServidoresConfig.size() && i < config.servidoresSalvos.size(); ++i) {
             if (dentro(btServidoresConfig[i], x, y)) {
-                campoServidor.valor = paraW(config.servidores[i]);
-                config.servidor = config.servidores[i];
+                const auto& s = config.servidoresSalvos[i];
+                campoServidor.valor = paraW(s.endereco);
+                campoSala.valor = paraW(s.sala);
+                if (!s.apelido.empty()) campoNome.valor = paraW(s.apelido);
+                config.servidor = s.endereco;
+                config.sala = s.sala;
+                if (!s.apelido.empty()) config.nome = s.apelido;
                 config.salvar();
                 abaConfig = 0;
+                rolagemConfig = 0;
                 return;
             }
         }
@@ -2622,10 +3346,37 @@ void Aplicacao::Interno::clique(float x, float y) {
 
     if (modal == Modal::Fonte) {
         if (dentro(btModalFechar, x, y)) { fecharModal(); return; }
-        // Trocar de aba volta a rolagem ao topo: a lista e outra.
         if (dentro(btAbaTelas, x, y)) { abaModal = 0; rolagemModal = 0; return; }
-        if (dentro(btAbaCameras, x, y)) { abaModal = 1; rolagemModal = 0; return; }
-        if (dentro(btModalAudio, x, y)) { audioNoModal = !audioNoModal; return; }
+        if (dentro(btAbaJanelas, x, y)) {
+            abaModal = 1;
+            rolagemModal = 0;
+            janelasDisponiveis = WindowCapture::listar(janela);
+            previasJanelasModal.clear();
+            previasJanelasModal.resize(janelasDisponiveis.size());
+            ultimaPreviaJanela = {};
+            return;
+        }
+        if (!cameras.empty() && dentro(btAbaCameras, x, y)) { abaModal = 2; rolagemModal = 0; return; }
+        for (int m = 0; m < 3; ++m) {
+            if (dentro(btModalModoAudio[m], x, y)) {
+                modoAudioNoModal = m;
+                if (m == 1) {
+                    appsRodando = listarAppsEmExecucao();
+                    if (appAudioNoModal.empty() && !appsRodando.empty()) {
+                        appAudioNoModal = appsRodando[0];
+                    }
+                }
+                return;
+            }
+        }
+        if (modoAudioNoModal == 1) {
+            for (size_t i = 0; i < btModalAppsAudio.size() && i < appsRodando.size(); ++i) {
+                if (dentro(btModalAppsAudio[i], x, y)) {
+                    appAudioNoModal = appsRodando[i];
+                    return;
+                }
+            }
+        }
 
         for (size_t i = 0; i < btQualidades.size(); ++i) {
             if (dentro(btQualidades[i], x, y)) {
@@ -2641,7 +3392,12 @@ void Aplicacao::Interno::clique(float x, float y) {
                 const auto achou = std::find(telasNoModal.begin(), telasNoModal.end(), indice);
                 if (achou != telasNoModal.end()) telasNoModal.erase(achou);
                 else telasNoModal.push_back(indice);
-            } else if (i < cameras.size()) {
+            } else if (abaModal == 1 && i < janelasDisponiveis.size()) {
+                HWND h = janelasDisponiveis[i].hwnd;
+                const auto achou = std::find(janelasNoModal.begin(), janelasNoModal.end(), h);
+                if (achou != janelasNoModal.end()) janelasNoModal.erase(achou);
+                else janelasNoModal.push_back(h);
+            } else if (abaModal == 2 && i < cameras.size()) {
                 const std::string& id = cameras[i].id;
                 const auto achou = std::find(camerasNoModal.begin(), camerasNoModal.end(), id);
                 if (achou != camerasNoModal.end()) {
@@ -2649,19 +3405,14 @@ void Aplicacao::Interno::clique(float x, float y) {
                 } else {
                     camerasNoModal.push_back(id);
                 }
-                // A câmera abre na hora em que é marcada: sem isso o cartão
-                // ficaria marcado mostrando "sem imagem ainda", e a pessoa não
-                // teria como se enquadrar antes de aparecer.
                 aplicarCameras(camerasNoModal);
-                // aplicarCameras devolve so as que realmente abriram: uma que
-                // falhou nao pode continuar marcada no modal.
                 camerasNoModal = camerasEscolhidas;
             }
             return;
         }
 
         if (dentro(btModalConfirmar, x, y) &&
-            !(telasNoModal.empty() && camerasNoModal.empty())) {
+            !(telasNoModal.empty() && janelasNoModal.empty() && camerasNoModal.empty())) {
             confirmarModal();
         }
         return;
@@ -2688,15 +3439,21 @@ void Aplicacao::Interno::clique(float x, float y) {
         abrirConfig();
         return;
     }
+    if (dentro(btBarraAudio, x, y)) {
+        alternarAudioAoVivo();
+        return;
+    }
+    if (dentro(btBarraLink, x, y)) {
+        copiarLinkConvite();
+        return;
+    }
     if (dentro(btBarraFonte, x, y)) {
         abrirModal();
         return;
     }
-    if (dentro(btBarraCamera, x, y)) {
-        // O mesmo modal, ja na aba das cameras: quem clicou na camera quer a
-        // camera, nao a lista de telas.
+    if (!cameras.empty() && dentro(btBarraCamera, x, y)) {
         abrirModal();
-        abaModal = 1;
+        abaModal = 2;
         return;
     }
     if (dentro(btBarraTransmitir, x, y)) {
@@ -2727,13 +3484,42 @@ void Aplicacao::Interno::clique(float x, float y) {
         alternarTelaCheia();
         return;
     }
-    // Clicar num quadro põe aquela transmissão em primeiro - é o que decide
-    // quem aparece quando o palco está dividido em menos quadros do que há
-    // gente transmitindo.
+    for (size_t i = 0; i < btResetZoomQuadros.size() && i < chavesResetZoomQuadros.size(); ++i) {
+        if (dentro(btResetZoomQuadros[i], x, y)) {
+            zoomsQuadros.erase(chavesResetZoomQuadros[i]);
+            return;
+        }
+    }
+    for (size_t i = 0; i < btOcultarQuadros.size() && i < chavesOcultarQuadros.size(); ++i) {
+        if (dentro(btOcultarQuadros[i], x, y)) {
+            alternarOcultarStream(chavesOcultarQuadros[i]);
+            return;
+        }
+    }
+    for (size_t i = 0; i < btMutarQuadros.size() && i < chavesMutarQuadros.size(); ++i) {
+        if (dentro(btMutarQuadros[i], x, y)) {
+            alternarMuteStream(chavesMutarQuadros[i]);
+            return;
+        }
+    }
+    // Clicar num quadro: se estiver com zoom, inicia pan por arrasto; senão põe no palco.
     for (size_t i = 0; i < btQuadros.size() && i < chavesQuadros.size(); ++i) {
         if (!dentro(btQuadros[i], x, y)) continue;
+        const std::string& chave = chavesQuadros[i];
+        auto itZ = zoomsQuadros.find(chave);
+        if (itZ != zoomsQuadros.end() && itZ->second.zoom > 1.01f) {
+            arrastandoPan = true;
+            chavePan = chave;
+            panInicioMouseX = x;
+            panInicioMouseY = y;
+            panInicioX = itZ->second.panX;
+            panInicioY = itZ->second.panY;
+            areaPanAtiva = btQuadros[i];
+            ::SetCapture(janela);
+            return;
+        }
         std::lock_guard t(travaTransmissoes);
-        noPalco = chavesQuadros[i];
+        noPalco = chave;
         return;
     }
     if (dentro(btMaximizar, x, y)) {
@@ -2743,14 +3529,17 @@ void Aplicacao::Interno::clique(float x, float y) {
     }
 
     if (telaAtual == Tela::Entrada) {
-        for (Campo* campo : {&campoNome, &campoServidor, &campoSala}) {
+        for (Campo* campo : {&campoNome, &campoServidor, &campoSala, &campoSenha}) {
             campo->focado = dentro(campo->area, x, y);
             if (!campo->focado) campo->tudoSelecionado = false;
         }
-        for (size_t i = 0; i < btServidores.size() && i < config.servidores.size(); ++i) {
+        for (size_t i = 0; i < btServidores.size() && i < config.servidoresSalvos.size(); ++i) {
             if (dentro(btServidores[i], x, y)) {
-                campoServidor.valor = paraW(config.servidores[i]);
+                const auto& s = config.servidoresSalvos[i];
+                campoServidor.valor = paraW(s.endereco);
                 campoServidor.tudoSelecionado = false;
+                campoSala.valor = paraW(s.sala);
+                if (!s.apelido.empty()) campoNome.valor = paraW(s.apelido);
                 return;
             }
         }
@@ -2778,6 +3567,34 @@ void Aplicacao::Interno::clique(float x, float y) {
     if (dentro(btEscolher, x, y)) {
         abrirModal();
         return;
+    }
+
+    // Slider de volume por stream na barra lateral (vem antes do clique do cartão).
+    for (size_t i = 0; i < btVolumesSidebar.size() && i < chavesVolumesSidebar.size(); ++i) {
+        if (dentro(btVolumesSidebar[i], x, y)) {
+            arrastandoVolumeStream = true;
+            chaveVolumeStream = chavesVolumesSidebar[i];
+            barraVolumeStreamAtiva = btVolumesSidebar[i];
+            ::SetCapture(janela);
+            ajustarVolumeStreamPor(x);
+            return;
+        }
+    }
+
+    // Botão de ocultar/mostrar prévia na barra lateral.
+    for (size_t i = 0; i < btOcultarSidebar.size() && i < chavesOcultarSidebar.size(); ++i) {
+        if (dentro(btOcultarSidebar[i], x, y)) {
+            alternarOcultarStream(chavesOcultarSidebar[i]);
+            return;
+        }
+    }
+
+    // Botão de mute por stream na barra lateral (vem antes do clique do cartão).
+    for (size_t i = 0; i < btMutarSidebar.size() && i < chavesMutarSidebar.size(); ++i) {
+        if (dentro(btMutarSidebar[i], x, y)) {
+            alternarMuteStream(chavesMutarSidebar[i]);
+            return;
+        }
     }
 
     // Cartao de transmissao: poe aquela no palco.
@@ -2849,15 +3666,17 @@ void Aplicacao::Interno::desenharCampoSimples(Campo& campo) {
         return;
     }
 
+    const std::wstring exibido =
+        campo.senha ? std::wstring(campo.valor.size(), L'•') : campo.valor;
     if (campo.tudoSelecionado) {
-        const float larguraTexto = render.larguraDoTexto(campo.valor, Fonte::Corpo);
+        const float larguraTexto = render.larguraDoTexto(exibido, Fonte::Corpo);
         render.retangulo(D2D1::RectF(interna.left - 3, interna.top + 9,
                                      interna.left + larguraTexto + 3, interna.bottom - 9),
                          tema::kVerdeSuave, 4);
     }
     const bool piscar =
         campo.focado && !campo.tudoSelecionado && (::GetTickCount64() / 500) % 2 == 0;
-    render.texto(campo.valor + (piscar ? L"|" : L""), interna, tema::kTexto, Fonte::Corpo);
+    render.texto(exibido + (piscar ? L"|" : L""), interna, tema::kTexto, Fonte::Corpo);
 }
 
 void Aplicacao::Interno::desenharCampo(Campo& campo, const std::wstring& rotulo) {
@@ -2873,18 +3692,20 @@ void Aplicacao::Interno::desenharCampo(Campo& campo, const std::wstring& rotulo)
     if (campo.valor.empty()) {
         render.texto(campo.dica, interna, tema::kApagado, Fonte::Corpo);
     } else {
+        const std::wstring exibido =
+            campo.senha ? std::wstring(campo.valor.size(), L'•') : campo.valor;
         // Cursor piscando só no campo com foco: sem isso não dá para saber onde
         // a digitação vai cair.
         if (campo.tudoSelecionado) {
             // Fundo verde no texto marcado, para o Ctrl+A ter efeito visível.
-            const float larguraTexto = render.larguraDoTexto(campo.valor, Fonte::Corpo);
+            const float larguraTexto = render.larguraDoTexto(exibido, Fonte::Corpo);
             render.retangulo(D2D1::RectF(interna.left - 3, interna.top + 9,
                                          interna.left + larguraTexto + 3, interna.bottom - 9),
                              tema::kVerdeSuave, 4);
         }
         const bool piscar = campo.focado && !campo.tudoSelecionado &&
                             (::GetTickCount64() / 500) % 2 == 0;
-        render.texto(campo.valor + (piscar ? L"|" : L""), interna, tema::kTexto, Fonte::Corpo);
+        render.texto(exibido + (piscar ? L"|" : L""), interna, tema::kTexto, Fonte::Corpo);
     }
 }
 
@@ -2915,7 +3736,7 @@ void Aplicacao::Interno::desenharBarraDeAcoes() {
     const bool ligado = conectado.load();
     render.retangulo(D2D1::RectF(barra.left + 56, (barra.top + barra.bottom) / 2 - 4,
                                  barra.left + 64, (barra.top + barra.bottom) / 2 + 4),
-                     ligado ? tema::kVerde : tema::kApagado, 4);
+                     ligado ? tema::kVerde : tema::kVermelho, 4);
 
     std::wstring estado = L"Desconectado";
     if (ligado) {
@@ -2924,121 +3745,232 @@ void Aplicacao::Interno::desenharBarraDeAcoes() {
             std::lock_guard trava(travaPares);
             quantas = pares.size() + 1;
         }
-        estado = L"Conectado em " + campoSala.valor + L"  (" + std::to_wstring(quantas) + L")";
+        estado = campoSala.valor + L" (" + std::to_wstring(quantas) + L")";
     }
-    render.texto(estado, D2D1::RectF(barra.left + 72, barra.top, barra.right - 400, barra.bottom),
+    const float larguraEstado = render.larguraDoTexto(estado, Fonte::Botao);
+    render.texto(estado, D2D1::RectF(barra.left + 72, barra.top, barra.right - 460, barra.bottom),
                  ligado ? tema::kTexto : tema::kApagado, Fonte::Botao);
 
-    // ---- direita: as ações, montadas da borda para dentro
+    // Indicador discreto "Ao vivo" ao lado do nome da sala (sem jargão técnico).
+    if (ligado && transmitindo) {
+        const std::wstring rotuloVivo = L"Ao vivo";
+        const float mx = barra.left + 84 + larguraEstado;
+        const float vw = render.larguraDoTexto(rotuloVivo, Fonte::Pequena) + 26;
+        if (mx + vw < barra.right - 460) {
+            const auto pillVivo = D2D1::RectF(mx, barra.top + 15, mx + vw, barra.bottom - 15);
+            render.retangulo(pillVivo, tema::kVermelhoSuave, 6);
+            render.contorno(pillVivo, tema::kVermelhoLinha, 6);
+            icone::aoVivo(render,
+                          D2D1::RectF(pillVivo.left + 8, pillVivo.top, pillVivo.left + 16,
+                                      pillVivo.bottom),
+                          tema::kVermelho, 6.0f);
+            render.texto(rotuloVivo,
+                         D2D1::RectF(pillVivo.left + 18, pillVivo.top, pillVivo.right - 6,
+                                     pillVivo.bottom),
+                         tema::kVermelho, Fonte::Pequena);
+        }
+    }
+
+    // ---- direita: as ações (ordem e estilo fiel ao TopBar.tsx)
     float x = barra.right - 10;
 
     auto botao = [&](float largura) {
-        const auto area = D2D1::RectF(x - largura, barra.top + 8, x, barra.bottom - 8);
+        const auto area = D2D1::RectF(x - largura, barra.top + 10, x, barra.bottom - 10);
         x = area.left - 6;
         return area;
     };
 
-    // Engrenagem.
-    btEngrenagem = botao(36);
+    // Sair / Entrar (igual ao .topbar-connect-btn do greenlabs-desktop).
+    btBarraSair = botao(ligado ? 72.0f : 84.0f);
+    {
+        const bool sob = apontando(btBarraSair);
+        if (ligado) {
+            render.retangulo(btBarraSair, sob ? tema::cor(0xFF4D5A, 0.22f) : tema::kVermelhoSuave, 10);
+            render.contorno(btBarraSair, tema::kVermelhoLinha, 10);
+            const auto aIco = D2D1::RectF(btBarraSair.left + 10, btBarraSair.top, btBarraSair.left + 26, btBarraSair.bottom);
+            icone::porta(render, aIco, tema::kVermelho, 14.0f, 1.5f);
+            render.texto(L"Sair", D2D1::RectF(btBarraSair.left + 28, btBarraSair.top, btBarraSair.right - 8, btBarraSair.bottom),
+                         tema::kVermelho, Fonte::Pequena);
+            registrarDica(btBarraSair, L"Sair da sala");
+        } else {
+            render.retangulo(btBarraSair, sob ? tema::kVerde : tema::kVerdeForte, 10);
+            render.contorno(btBarraSair, tema::kVerde, 10);
+            const auto aIco = D2D1::RectF(btBarraSair.left + 10, btBarraSair.top, btBarraSair.left + 26, btBarraSair.bottom);
+            icone::tomada(render, aIco, tema::kFundo, 14.0f, 1.5f);
+            render.texto(L"Entrar", D2D1::RectF(btBarraSair.left + 28, btBarraSair.top, btBarraSair.right - 8, btBarraSair.bottom),
+                         tema::kFundo, Fonte::Botao);
+            registrarDica(btBarraSair, L"Reconectar à sala");
+        }
+    }
+
+    // Engrenagem (.icon-btn-only.sm).
+    btEngrenagem = botao(34);
     {
         const bool sob = apontando(btEngrenagem);
         render.retangulo(btEngrenagem, sob ? tema::kPainel3 : tema::kPainel2, 10);
         render.contorno(btEngrenagem, sob ? tema::kLinhaForte : tema::kLinha, 10);
-        icone::engrenagem(render, btEngrenagem, sob ? tema::kTexto : tema::kApagado, 16.0f);
+        icone::engrenagem(render, btEngrenagem, sob ? tema::kTexto : tema::kApagado, 15.0f);
+        registrarDica(btEngrenagem, L"Configurações");
     }
 
-    // Câmera e tela: os dois abrem o mesmo modal, cada um na aba dele. É o
-    // mesmo par de botões da barra do Electron.
-    btBarraCamera = botao(36);
-    {
+    // Copiar link de convite (quando conectado).
+    if (ligado) {
+        btBarraLink = botao(34);
+        const bool sob = apontando(btBarraLink);
+        render.retangulo(btBarraLink, sob ? tema::kPainel3 : tema::kPainel2, 10);
+        render.contorno(btBarraLink, sob ? tema::kLinhaForte : tema::kLinha, 10);
+        icone::link(render, btBarraLink, sob ? tema::kVerde : tema::kApagado, 14.0f);
+        registrarDica(btBarraLink, L"Copiar link de convite");
+    } else {
+        btBarraLink = {};
+    }
+
+    // Câmera (.topbar-btn): só aparece se o computador tiver pelo menos 1 câmera.
+    if (!cameras.empty()) {
+        const bool camAtiva = camerasVivas() > 0;
+        btBarraCamera = botao(86);
         const bool sob = apontando(btBarraCamera);
-        render.retangulo(btBarraCamera, sob ? tema::kPainel3 : tema::kPainel2, 10);
-        render.contorno(btBarraCamera, sob ? tema::kLinhaForte : tema::kLinha, 10);
-        icone::camera(render, btBarraCamera,
-                      camerasVivas() > 0 ? tema::kVerde : (sob ? tema::kTexto : tema::kApagado),
-                      15.0f);
+        render.retangulo(btBarraCamera,
+                         camAtiva ? tema::kAzulSuave : (sob ? tema::kPainel3 : tema::kPainel2), 10);
+        render.contorno(btBarraCamera,
+                        camAtiva ? tema::kAzulLinha : (sob ? tema::kLinhaForte : tema::kLinha), 10);
+        const auto corC = camAtiva ? tema::kAzul : (sob ? tema::kTexto : tema::kApagado);
+        icone::camera(render,
+                      D2D1::RectF(btBarraCamera.left + 10, btBarraCamera.top, btBarraCamera.left + 26,
+                                  btBarraCamera.bottom),
+                      corC, 14.0f);
+        render.texto(L"Câmera",
+                     D2D1::RectF(btBarraCamera.left + 28, btBarraCamera.top, btBarraCamera.right - 8,
+                                 btBarraCamera.bottom),
+                     corC, Fonte::Pequena);
+        registrarDica(btBarraCamera, L"Escolher câmeras");
+    } else {
+        btBarraCamera = {};
     }
 
-    btBarraFonte = botao(36);
+    // Fontes (Telas / Janelas).
+    btBarraFonte = botao(72);
     {
         const bool sob = apontando(btBarraFonte);
+        const bool temFonte = !telasLigadas.empty() || !janelasLigadas.empty();
         render.retangulo(btBarraFonte, sob ? tema::kPainel3 : tema::kPainel2, 10);
         render.contorno(btBarraFonte, sob ? tema::kLinhaForte : tema::kLinha, 10);
-        icone::monitor(render, btBarraFonte,
-                       !telasLigadas.empty() ? tema::kVerde : (sob ? tema::kTexto : tema::kApagado),
-                       15.0f);
+        const auto corF = (transmitindo && temFonte) ? tema::kVerde : (sob ? tema::kTexto : tema::kApagado);
+        icone::monitor(render,
+                       D2D1::RectF(btBarraFonte.left + 10, btBarraFonte.top, btBarraFonte.left + 26,
+                                   btBarraFonte.bottom),
+                       corF, 14.0f);
+        render.texto(L"Tela",
+                     D2D1::RectF(btBarraFonte.left + 28, btBarraFonte.top, btBarraFonte.right - 8,
+                                 btBarraFonte.bottom),
+                     corF, Fonte::Pequena);
+        registrarDica(btBarraFonte, L"Escolher telas ou janelas");
     }
 
-    // Divisão do palco: três botões grudados, num trilho só - o layout-picker.
+    // Transmitir / Parar (.topbar-btn.active-live quando ao vivo, CTA verde quando parado).
+    btBarraTransmitir = botao(transmitindo ? 88.0f : 112.0f);
     {
-        const float largura = 3 * 32 + 8;
-        const auto trilho = D2D1::RectF(x - largura, barra.top + 8, x, barra.bottom - 8);
+        const bool sob = apontando(btBarraTransmitir);
+        if (transmitindo) {
+            render.retangulo(btBarraTransmitir,
+                             sob ? tema::cor(0xFF4D5A, 0.24f) : tema::kVermelhoSuave, 10);
+            render.contorno(btBarraTransmitir, tema::kVermelhoLinha, 10);
+        } else {
+            render.retangulo(btBarraTransmitir, sob ? tema::kVerde : tema::kVerdeForte, 10);
+            render.contorno(btBarraTransmitir, tema::kVerde, 10);
+        }
+        const auto corTexto = transmitindo ? tema::kVermelho : tema::kFundo;
+        const std::wstring rotulo = transmitindo ? L"Parar" : L"Transmitir";
+        const float larguraTexto = render.larguraDoTexto(rotulo, Fonte::Pequena);
+        const float meio = (btBarraTransmitir.left + btBarraTransmitir.right) / 2;
+        const float inicio = meio - (larguraTexto + 20) / 2;
+        const auto areaIcone =
+            D2D1::RectF(inicio, btBarraTransmitir.top, inicio + 14, btBarraTransmitir.bottom);
+        if (transmitindo) icone::parar(render, areaIcone, corTexto, 9.0f);
+        else icone::transmitir(render, areaIcone, corTexto, 14.0f, 1.6f);
+        render.texto(rotulo,
+                     D2D1::RectF(inicio + 20, btBarraTransmitir.top, btBarraTransmitir.right,
+                                 btBarraTransmitir.bottom),
+                     corTexto, Fonte::Pequena);
+    }
+
+    // Divisão do palco: três botões grudados, num trilho só (.layout-picker).
+    {
+        const float largura = 3 * 30 + 8;
+        const auto trilho = D2D1::RectF(x - largura, barra.top + 10, x, barra.bottom - 10);
         x = trilho.left - 6;
         render.retangulo(trilho, tema::kPainel2, 10);
         render.contorno(trilho, tema::kLinha, 10);
 
         btDivisoes.clear();
         for (int i = 0; i < 3; ++i) {
-            const auto area = D2D1::RectF(trilho.left + 4 + static_cast<float>(i) * 32,
-                                          trilho.top + 4, trilho.left + 4 + static_cast<float>(i + 1) * 32,
+            const auto area = D2D1::RectF(trilho.left + 4 + static_cast<float>(i) * 30,
+                                          trilho.top + 4, trilho.left + 4 + static_cast<float>(i + 1) * 30,
                                           trilho.bottom - 4);
             const int quantas = (i == 0) ? 1 : (i == 1) ? 2 : 4;
             const bool ativa = divisoes == quantas;
             const bool sob = !ativa && apontando(area);
-            if (ativa) render.retangulo(area, tema::kVerdeSuave, 8);
-            else if (sob) render.retangulo(area, tema::kPainel3, 8);
+            if (ativa) render.retangulo(area, tema::kVerdeSuave, 7);
+            else if (sob) render.retangulo(area, tema::kPainel3, 7);
             const auto cor = ativa ? tema::kVerde : (sob ? tema::kTexto : tema::kApagado);
-            if (i == 0) icone::umQuadro(render, area, cor);
-            else if (i == 1) icone::doisQuadros(render, area, cor);
-            else icone::quatroQuadros(render, area, cor);
+            if (i == 0) {
+                icone::umQuadro(render, area, cor);
+                registrarDica(area, L"Palco com 1 quadro");
+            } else if (i == 1) {
+                icone::doisQuadros(render, area, cor);
+                registrarDica(area, L"Palco com 2 quadros");
+            } else {
+                icone::quatroQuadros(render, area, cor);
+                registrarDica(area, L"Palco com 4 quadros");
+            }
             btDivisoes.push_back(area);
         }
     }
 
-    // Transmitir e parar, na barra: e a acao principal e precisa de peso.
-    btBarraTransmitir = botao(transmitindo ? 104.0f : 128.0f);
+    // Botão rápido 1-clique para ligar/desligar o som da transmissão.
     {
-        const bool sob = apontando(btBarraTransmitir);
-        const auto fundo = transmitindo ? (sob ? tema::kVermelho : tema::kVermelhoSuave)
-                                        : (sob ? tema::kVerde : tema::kVerdeForte);
-        render.retangulo(btBarraTransmitir, fundo, 10);
-        const auto corTexto = transmitindo ? tema::kTexto : tema::kFundo;
-        const std::wstring rotulo = transmitindo ? L"Parar" : L"Transmitir";
-        const float larguraTexto = render.larguraDoTexto(rotulo, Fonte::Pequena);
-        const float meio = (btBarraTransmitir.left + btBarraTransmitir.right) / 2;
-        const float inicio = meio - (larguraTexto + 22) / 2;
-        const auto areaIcone =
-            D2D1::RectF(inicio, btBarraTransmitir.top, inicio + 16, btBarraTransmitir.bottom);
-        if (transmitindo) icone::parar(render, areaIcone, corTexto, 10.0f);
-        else icone::transmitir(render, areaIcone, corTexto, 14.0f, 1.6f);
-        render.texto(rotulo,
-                     D2D1::RectF(inicio + 22, btBarraTransmitir.top, btBarraTransmitir.right,
-                                 btBarraTransmitir.bottom),
-                     corTexto, Fonte::Pequena);
-    }
-
-    // Sair da sala, na barra, como no Electron: a porta vermelha quando se está
-    // dentro, a tomada verde quando não. É o mesmo botão trocando de papel -
-    // sempre no mesmo lugar, que é o que a mão decora.
-    btBarraSair = botao(36);
-    {
-        const bool sob = apontando(btBarraSair);
-        if (ligado) {
-            render.retangulo(btBarraSair, sob ? tema::kVermelho : tema::kVermelhoSuave, 10);
-            icone::porta(render, btBarraSair, sob ? tema::kTexto : tema::kFundo, 16.0f, 1.6f);
-        } else {
-            render.retangulo(btBarraSair, sob ? tema::kVerde : tema::kVerdeForte, 10);
-            icone::tomada(render, btBarraSair, tema::kFundo, 15.0f, 1.6f);
+        const bool somOn = audioLigado;
+        const bool falhaCap = transmitindo && somOn && !audio.ativo();
+        std::wstring rotSom = somOn ? L"Som" : L"Sem som";
+        if (somOn && config.modoWhitelistAudio && !config.appAudioUnico.empty()) {
+            std::wstring curto = nomeAmigavelApp(config.appAudioUnico);
+            if (curto.size() > 10) curto = curto.substr(0, 10) + L"…";
+            rotSom = L"Só " + curto;
         }
+        const float largSom = render.larguraDoTexto(rotSom, Fonte::Pequena) + 34.0f;
+        btBarraAudio = botao(largSom);
+        const bool sob = apontando(btBarraAudio);
+        const auto fundoSom = falhaCap ? tema::kVermelhoSuave
+                                       : (somOn ? tema::kVerdeSuave : (sob ? tema::kPainel3 : tema::kPainel2));
+        const auto bordaSom = falhaCap ? tema::kVermelhoLinha
+                                       : (somOn ? tema::kVerdeLinha : (sob ? tema::kLinhaForte : tema::kLinha));
+        const auto corSom = falhaCap ? tema::kVermelho
+                                     : (somOn ? tema::kVerde : (sob ? tema::kTexto : tema::kApagado));
+        render.retangulo(btBarraAudio, fundoSom, 10);
+        render.contorno(btBarraAudio, bordaSom, 10);
+        icone::som(render,
+                   D2D1::RectF(btBarraAudio.left + 8, btBarraAudio.top, btBarraAudio.left + 24,
+                               btBarraAudio.bottom),
+                   corSom, !somOn, 13.0f);
+        render.texto(rotSom,
+                     D2D1::RectF(btBarraAudio.left + 26, btBarraAudio.top, btBarraAudio.right - 8,
+                                 btBarraAudio.bottom),
+                     corSom, Fonte::Pequena);
+        std::wstring dicaSom = somOn ? L"Clique para desativar o som da transmissão"
+                                     : L"Clique para ativar o som da transmissão";
+        if (somOn && config.modoWhitelistAudio && !config.appAudioUnico.empty()) {
+            dicaSom = L"Som: só " + nomeAmigavelApp(config.appAudioUnico) + L" (clique para mutar)";
+        }
+        registrarDica(btBarraAudio, dicaSom);
     }
 
-    // Pastilha do ping.
+    // Pastilha do ping (.mini-ping).
     if (ligado) {
         const std::wstring texto = std::to_wstring(sinal.pingMs()) + L"ms";
         const float largura = render.larguraDoTexto(texto, Fonte::Pequena) + 26;
         const auto pastilha = botao(largura);
-        render.retangulo(pastilha, tema::kVerdeSuave, 9);
-        render.contorno(pastilha, tema::kVerdeLinha, 9);
+        render.retangulo(pastilha, tema::kPainel2, 10);
+        render.contorno(pastilha, tema::kLinha, 10);
         icone::aoVivo(render,
                       D2D1::RectF(pastilha.left + 8, pastilha.top, pastilha.left + 16,
                                   pastilha.bottom),
@@ -3046,7 +3978,7 @@ void Aplicacao::Interno::desenharBarraDeAcoes() {
         render.texto(texto,
                      D2D1::RectF(pastilha.left + 18, pastilha.top, pastilha.right - 6,
                                  pastilha.bottom),
-                     tema::kVerde, Fonte::Pequena);
+                     tema::kTexto, Fonte::Pequena);
     }
 }
 
@@ -3076,9 +4008,16 @@ void Aplicacao::Interno::desenharBarraTitulo() {
     if (sobFechar) render.retangulo(btFechar, tema::kVermelho);
 
     icone::minimizar(render, btMinimizar, tema::kApagado);
-    if (::IsZoomed(janela)) icone::restaurar(render, btMaximizar, tema::kApagado);
-    else icone::maximizar(render, btMaximizar, tema::kApagado);
+    if (::IsZoomed(janela)) {
+        icone::restaurar(render, btMaximizar, tema::kApagado);
+        registrarDica(btMaximizar, L"Restaurar janela");
+    } else {
+        icone::maximizar(render, btMaximizar, tema::kApagado);
+        registrarDica(btMaximizar, L"Maximizar janela");
+    }
     icone::fechar(render, btFechar, sobFechar ? tema::kTexto : tema::kVermelho);
+    registrarDica(btMinimizar, L"Minimizar");
+    registrarDica(btFechar, L"Minimizar para a bandeja");
 }
 
 void Aplicacao::Interno::desenharEntrada() {
@@ -3087,9 +4026,9 @@ void Aplicacao::Interno::desenharEntrada() {
 
     const float largCartao = 560;
     const size_t capacidade = static_cast<size_t>(std::max(0.0f,
-        std::min(3.0f, (alt - tema::kAlturaTitulo - 460 - 62) / 40)));
-    const size_t servidoresVisiveis = std::min(config.servidores.size(), capacidade);
-    const float altCartao = 460 + (servidoresVisiveis ? 34 + 40 * static_cast<float>(servidoresVisiveis) : 0);
+        std::min(3.0f, (alt - tema::kAlturaTitulo - 536 - 62) / 40)));
+    const size_t servidoresVisiveis = std::min(config.servidoresSalvos.size(), capacidade);
+    const float altCartao = 536 + (servidoresVisiveis ? 34 + 40 * static_cast<float>(servidoresVisiveis) : 0);
     const float x = (larg - largCartao) / 2;
     const float y = (alt - altCartao) / 2 + tema::kAlturaTitulo / 2;
 
@@ -3108,28 +4047,24 @@ void Aplicacao::Interno::desenharEntrada() {
 
     const float larguraCampo = largCartao - 72;
     campoNome.area = D2D1::RectF(x + 36, y + 194, x + 36 + larguraCampo, y + 240);
-    campoServidor.area = D2D1::RectF(x + 36, y + 284, x + 36 + larguraCampo * 0.65f - 7, y + 330);
-    campoSala.area = D2D1::RectF(campoServidor.area.right + 14, y + 284, x + 36 + larguraCampo, y + 330);
+    campoServidor.area = D2D1::RectF(x + 36, y + 278, x + 36 + larguraCampo, y + 324);
+    campoSala.area = D2D1::RectF(x + 36, y + 362, x + 36 + larguraCampo * 0.50f - 7, y + 408);
+    campoSenha.area = D2D1::RectF(campoSala.area.right + 14, y + 362, x + 36 + larguraCampo, y + 408);
 
     desenharCampo(campoNome, L"SEU APELIDO");
     desenharCampo(campoServidor, L"SERVIDOR");
     desenharCampo(campoSala, L"SALA");
+    desenharCampo(campoSenha, L"SENHA DA SALA (OPCIONAL)");
 
     render.texto(L"Tela, câmera e som do sistema. Sem cadastro.",
-                 D2D1::RectF(x + 36, y + 342, x + largCartao - 36, y + 366),
+                 D2D1::RectF(x + 36, y + 418, x + largCartao - 36, y + 442),
                  tema::kApagado, Fonte::Pequena);
 
-    btEntrar = D2D1::RectF(x + 36, y + 380, x + 36 + larguraCampo, y + 428);
+    btEntrar = D2D1::RectF(x + 36, y + 452, x + 36 + larguraCampo, y + 500);
     desenharBotao(btEntrar, L"ENTRAR NA SALA", true);
 
-    // O aviso vem ANTES da lista, dentro do cartão.
-    //
-    // Ele morava embaixo do cartão, no mesmo lugar do rótulo "SERVIDORES
-    // SALVOS" - as duas frases se sobrepunham, e "Conectando..." aparecia
-    // escrito por cima do rótulo. Aqui ele fica onde a pessoa está olhando: no
-    // botão que acabou de apertar.
     if (!aviso.empty()) {
-        render.texto(aviso, D2D1::RectF(x + 36, y + 432, x + largCartao - 36, y + 456),
+        render.texto(aviso, D2D1::RectF(x + 36, y + 506, x + largCartao - 36, y + 530),
                      aviso.rfind(L"Conectando", 0) == 0 ? tema::kApagado : tema::kVermelho,
                      Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
@@ -3137,23 +4072,35 @@ void Aplicacao::Interno::desenharEntrada() {
     // Servidores já usados, como atalho. Clicar preenche o campo.
     btServidores.clear();
     if (servidoresVisiveis > 0) {
-        float linha = y + 466;
+        float linha = y + 542;
         render.texto(L"SERVIDORES SALVOS",
                      D2D1::RectF(x + 36, linha, x + largCartao - 36, linha + 16), tema::kApagado,
                      Fonte::Pequena);
         linha += 24;
 
         for (size_t i = 0; i < servidoresVisiveis; ++i) {
-            const auto& endereco = config.servidores[i];
+            const auto& srv = config.servidoresSalvos[i];
             const auto area = D2D1::RectF(x + 36, linha, x + largCartao - 36, linha + 34);
             btServidores.push_back(area);
 
-            const bool atual = paraUtf8(campoServidor.valor) == endereco;
-            render.retangulo(area, atual ? tema::kVerdeSuave : tema::kPainel2, tema::kRaioBotao);
+            const bool atual = paraUtf8(campoServidor.valor) == srv.endereco &&
+                               paraUtf8(campoSala.valor) == srv.sala;
+            const bool sob = apontando(area);
+            render.retangulo(area, atual ? tema::kVerdeSuave : (sob ? tema::kPainel3 : tema::kPainel2),
+                             tema::kRaioBotao);
             render.contorno(area, atual ? tema::kVerdeLinha : tema::kLinha, tema::kRaioBotao);
-            render.texto(paraW(endereco),
-                         D2D1::RectF(area.left + 14, area.top, area.right - 14, area.bottom),
+            std::wstring label = paraW(srv.endereco);
+            if (!srv.sala.empty()) label += L"  ·  " + paraW(srv.sala);
+            if (!srv.apelido.empty()) label += L" (" + paraW(srv.apelido) + L")";
+            render.texto(label,
+                         D2D1::RectF(area.left + 14, area.top, area.right - (srv.padrao ? 32 : 14),
+                                     area.bottom),
                          atual ? tema::kVerde : tema::kTexto, Fonte::Pequena);
+            if (srv.padrao) {
+                icone::estrela(render,
+                               D2D1::RectF(area.right - 28, area.top + 6, area.right - 8, area.bottom - 6),
+                               tema::kAmarelo, true, 12.0f);
+            }
             linha += 40;
         }
     }
@@ -3221,16 +4168,10 @@ void Aplicacao::Interno::desenharAoVivo() {
                            ? D2D1::RectF(0, 0, larg, alt)
                            : D2D1::RectF(tema::kEspaco, topo, painelX - tema::kEspaco,
                                          alt - tema::kEspaco);
-    // Palco mais escuro que o painel, e não igual: a imagem entra com a
-    // proporção dela e sobra faixa em volta. Na mesma cor do painel, essa faixa
-    // lia como "a interface está quebrada aqui"; escura, lê como moldura.
-    render.retangulo(palco, tema::kFundo, tema::kRaioCartao);
+    // Palco com cantos retos (0px) para encaixe perfeito com o vídeo D3D11.
+    render.retangulo(palco, tema::kFundo, 0.0f);
 
     // O que cabe no palco, na ordem em que vai aparecer.
-    //
-    // A escolhida primeiro, depois as outras, e a própria prévia por último -
-    // ver o que os outros mandam é o motivo de estar aqui; a própria tela a
-    // gente já tem na frente.
     struct Quadro {
         std::string chave;
         std::wstring nome;
@@ -3239,22 +4180,16 @@ void Aplicacao::Interno::desenharAoVivo() {
         bool camera;
     };
     std::vector<Quadro> quadros;
-    if (escolhida) {
+    if (escolhida && !streamOculta(escolhida->id)) {
         quadros.push_back({escolhida->id, escolhida->nome, escolhida->quadro, false, false});
     }
     for (const auto& n : aoVivo) {
+        if (streamOculta(n.id)) continue;
         if (escolhida && n.id == escolhida->id) continue;
         quadros.push_back({n.id, n.nome, n.quadro, false, false});
     }
-    // A própria imagem entra no palco SÓ transmitindo.
-    //
-    // Antes ela aparecia assim que uma tela estava escolhida, mesmo fora do ar.
-    // O palco passa a ideia de "isto está indo para a sala", e mostrar ali algo
-    // que não está indo é mentira - a pessoa vê a própria tela no palco e
-    // conclui que já está compartilhando. Para se enquadrar antes existe a
-    // prévia dentro do modal, que é onde a escolha acontece.
     if (transmitindo) {
-        if (telaLigada(monitorEscolhido)) {
+        if (telaLigada(monitorEscolhido) || !janelasCapturadas.empty()) {
             quadros.push_back({"previa", L"Você", previaDaTela(), true, false});
         }
         for (auto& c : camerasAbertas) {
@@ -3268,25 +4203,24 @@ void Aplicacao::Interno::desenharAoVivo() {
 
     btQuadros.clear();
     chavesQuadros.clear();
+    btMutarQuadros.clear();
+    chavesMutarQuadros.clear();
+    btOcultarQuadros.clear();
+    chavesOcultarQuadros.clear();
+    btResetZoomQuadros.clear();
+    chavesResetZoomQuadros.clear();
+    btExpandirQuadro = {};
 
     if (quadros.empty()) {
         // ---- estado vazio
         const float meio = (palco.top + palco.bottom) / 2.0f;
         const float meioX = (palco.left + palco.right) / 2.0f;
 
-        // Um monitor desenhado, como o Electron faz - e não a logo. A logo diz
-        // "este é o GreenLabs", que a pessoa já sabe; o monitor diz do que se
-        // está falando.
         icone::monitor(render, D2D1::RectF(meioX - 22, meio - 74, meioX + 22, meio - 30),
                        tema::kLinhaForte, 40.0f, 2.2f);
 
         const wchar_t* titulo;
         const wchar_t* dica;
-        // A placa de vídeo vem antes de tudo. Sem ela não há transmissão de
-        // tela possível, e mandar "clique em transmitir" nessa situação é
-        // mandar a pessoa clicar num botão que não vai fazer nada - foi
-        // exatamente assim que isto apareceu, com alguém clicando e o
-        // aplicativo "procurando imagem" para sempre, sem dizer o motivo.
         if (tela.semGPU()) {
             titulo = L"O driver de vídeo caiu";
             dica = L"Sem placa de vídeo não dá para transmitir a tela. "
@@ -3295,6 +4229,9 @@ void Aplicacao::Interno::desenharAoVivo() {
         } else if (!conectado.load()) {
             titulo = L"Você não está numa sala";
             dica = L"Entre numa sala para ver e ser visto.";
+        } else if (!aoVivo.empty()) {
+            titulo = L"Prévias ocultas";
+            dica = L"Clique no ícone do olho no painel lateral para reexibir.";
         } else {
             titulo = L"Nenhuma transmissão ativa";
             dica = L"Clique em transmitir para começar";
@@ -3303,35 +4240,32 @@ void Aplicacao::Interno::desenharAoVivo() {
                      tema::kTexto, Fonte::Subtitulo, DWRITE_TEXT_ALIGNMENT_CENTER);
         render.texto(dica, D2D1::RectF(palco.left, meio + 18, palco.right, meio + 42),
                      tema::kApagado, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
-        render.contorno(palco, tema::kLinha, tema::kRaioCartao);
+        render.contorno(palco, tema::kLinha, 0.0f);
     } else {
-        // ---- a grade
-        //
-        // As vagas que sobram ficam desenhadas e vazias, de propósito: sem
-        // elas, a única transmissão pularia de tamanho a cada pessoa que entra.
+        // ---- a grade (cantos retos 0px + borda limpa de 1px, sem overlays fixos)
         const int colunas = (divisoes == 1) ? 1 : 2;
         const int linhas = (divisoes == 4) ? 2 : 1;
-        const float vao = 8;
-        const float largCela = (palco.right - palco.left - vao * (colunas + 1)) / colunas;
-        const float altCela = (palco.bottom - palco.top - vao * (linhas + 1)) / linhas;
+        const float vao = (divisoes == 1) ? 0.0f : 4.0f;
+        const float largCela = (palco.right - palco.left - vao * (colunas - 1)) / colunas;
+        const float altCela = (palco.bottom - palco.top - vao * (linhas - 1)) / linhas;
 
         for (int i = 0; i < divisoes; ++i) {
             const int coluna = i % colunas;
             const int linha = i / colunas;
             const auto cela = D2D1::RectF(
-                palco.left + vao + static_cast<float>(coluna) * (largCela + vao),
-                palco.top + vao + static_cast<float>(linha) * (altCela + vao),
-                palco.left + vao + static_cast<float>(coluna) * (largCela + vao) + largCela,
-                palco.top + vao + static_cast<float>(linha) * (altCela + vao) + altCela);
+                palco.left + static_cast<float>(coluna) * (largCela + vao),
+                palco.top + static_cast<float>(linha) * (altCela + vao),
+                palco.left + static_cast<float>(coluna) * (largCela + vao) + largCela,
+                palco.top + static_cast<float>(linha) * (altCela + vao) + altCela);
 
             if (static_cast<size_t>(i) >= quadros.size()) {
-                // Vaga livre.
-                render.contorno(cela, tema::kLinha, 12);
+                // Vaga livre (cantos retos 0px).
+                render.contorno(cela, tema::kLinha, 0.0f, 1.0f);
                 const float meioX = (cela.left + cela.right) / 2;
                 const float meioY = (cela.top + cela.bottom) / 2;
                 icone::monitor(render, D2D1::RectF(meioX - 14, meioY - 30, meioX + 14, meioY - 2),
                                tema::kLinha, 22.0f, 1.6f);
-                render.texto(L"vaga livre",
+                render.texto(L"Vaga livre",
                              D2D1::RectF(cela.left, meioY + 6, cela.right, meioY + 26),
                              tema::kLinhaForte, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
                 continue;
@@ -3341,50 +4275,73 @@ void Aplicacao::Interno::desenharAoVivo() {
             const bool ativa = q.chave == noPalco;
             const bool sob = apontando(cela);
 
-            render.video(q.chave, q.imagem, cela);
-            if (ativa && divisoes > 1) render.contorno(cela, tema::kVerdeLinha, 12, 2.0f);
-            else if (sob) render.contorno(cela, tema::kLinhaForte, 12);
+            EstadoZoom z{};
+            if (auto itZ = zoomsQuadros.find(q.chave); itZ != zoomsQuadros.end()) z = itZ->second;
 
-            // Rodapé do quadro: pastilha com o ícone da fonte e o nome, sobre a
-            // imagem. Ancorado no VÍDEO e não na célula - a imagem entra com a
-            // proporção dela e quase nunca preenche a célula inteira, e uma
-            // etiqueta no meio da faixa preta fica solta, longe do que descreve.
-            const D2D1_RECT_F v = render.areaDoVideo(q.chave);
-            const bool temImagem = render.temQuadro(q.chave) && v.right > v.left;
-            const D2D1_RECT_F base = temImagem ? v : cela;
+            render.video(q.chave, q.imagem, cela, z.zoom, z.panX, z.panY);
+            if (ativa && divisoes > 1) render.contorno(cela, tema::kVerdeLinha, 0.0f, 1.5f);
+            else render.contorno(cela, sob ? tema::kLinhaForte : tema::kLinha, 0.0f, 1.0f);
 
-            std::wstring rotulo = q.nome;
-            if (q.minha) rotulo += L" · Você";
-
-            const float largura = render.larguraDoTexto(rotulo, Fonte::Pequena) + 44;
-            const auto etiqueta = D2D1::RectF(base.left + 10, base.bottom - 40,
-                                              (std::min)(base.left + 10 + largura, base.right - 10),
-                                              base.bottom - 10);
-            render.retangulo(etiqueta, tema::kFundo, 15);
-            if (ativa) render.contorno(etiqueta, tema::kVerdeLinha, 15);
-
-            const auto areaIcone =
-                D2D1::RectF(etiqueta.left + 10, etiqueta.top, etiqueta.left + 26, etiqueta.bottom);
-            if (q.camera) icone::camera(render, areaIcone, tema::kVerde, 13.0f);
-            else if (q.minha) icone::monitor(render, areaIcone, tema::kApagado, 13.0f);
-            else icone::aoVivo(render, areaIcone, tema::kVerde);
-
-            render.texto(rotulo,
-                         D2D1::RectF(etiqueta.left + 30, etiqueta.top, etiqueta.right - 6,
-                                     etiqueta.bottom),
-                         ativa ? tema::kVerde : tema::kTexto, Fonte::Pequena);
-
-            // Botão de expandir, no canto de cima à direita da imagem. Só
-            // aparece sob o ponteiro: um botão fixo sobre cada quadro é ruído
-            // permanente numa tela cujo conteúdo é a imagem.
+            // Vídeo totalmente limpo sem sobreposições fixas de nome ou qualidade.
+            // Controles discretos aparecem APENAS ao passar o mouse no canto superior direito.
             if (sob) {
-                const auto bt = D2D1::RectF(base.right - 42, base.top + 10, base.right - 10,
-                                            base.top + 42);
-                render.retangulo(bt, tema::kFundo, 9);
-                render.contorno(bt, tema::kLinha, 9);
-                if (telaCheia) icone::encolher(render, bt, tema::kTexto);
-                else icone::expandir(render, bt, tema::kTexto);
-                btExpandirQuadro = bt;
+                float rx = cela.right - 10.0f;
+                const float topBtn = cela.top + 10.0f;
+                const float botBtn = topBtn + 32.0f;
+
+                // Botão Tela Cheia
+                const auto btExp = D2D1::RectF(rx - 32.0f, topBtn, rx, botBtn);
+                apontando(btExp);
+                render.retangulo(btExp, tema::cor(0x05070A, 0.80f), 8);
+                render.contorno(btExp, tema::kLinhaForte, 8);
+                if (telaCheia) icone::encolher(render, btExp, tema::kTexto);
+                else icone::expandir(render, btExp, tema::kTexto);
+                registrarDica(btExp, telaCheia ? L"Sair da tela cheia (F11)" : L"Tela cheia (F11)");
+                btExpandirQuadro = btExp;
+                rx = btExp.left - 6.0f;
+
+                if (!q.minha) {
+                    // Botão Mute por stream
+                    const bool mutado = streamMutada(q.chave);
+                    const auto btSom = D2D1::RectF(rx - 32.0f, topBtn, rx, botBtn);
+                    const bool sobSom = apontando(btSom);
+                    render.retangulo(btSom, mutado ? tema::cor(0xFF4D5A, 0.30f) : tema::cor(0x05070A, 0.80f), 8);
+                    render.contorno(btSom, mutado ? tema::kVermelho
+                                                  : (sobSom ? tema::kLinhaForte : tema::kLinha), 8);
+                    icone::som(render, btSom, mutado ? tema::kVermelho : tema::kTexto, mutado, 13.0f);
+                    registrarDica(btSom, mutado ? L"Ativar áudio desta transmissão"
+                                                : L"Silenciar esta transmissão");
+                    btMutarQuadros.push_back(btSom);
+                    chavesMutarQuadros.push_back(q.chave);
+                    rx = btSom.left - 6.0f;
+
+                    // Botão Ocultar prévia
+                    const auto btOcult = D2D1::RectF(rx - 32.0f, topBtn, rx, botBtn);
+                    const bool sobOcult = apontando(btOcult);
+                    render.retangulo(btOcult, tema::cor(0x05070A, 0.80f), 8);
+                    render.contorno(btOcult, sobOcult ? tema::kLinhaForte : tema::kLinha, 8);
+                    icone::olho(render, btOcult, tema::kTexto, false, 13.0f);
+                    registrarDica(btOcult, L"Ocultar prévia desta transmissão");
+                    btOcultarQuadros.push_back(btOcult);
+                    chavesOcultarQuadros.push_back(q.chave);
+                    rx = btOcult.left - 6.0f;
+                }
+
+                // Pastilha Reset Zoom (ex: "1.5x ✕") quando ampliado
+                if (z.zoom > 1.01f) {
+                    wchar_t zBuf[24];
+                    ::swprintf_s(zBuf, L"%.1fx  ✕", z.zoom);
+                    const std::wstring zStr(zBuf);
+                    const float zw = render.larguraDoTexto(zStr, Fonte::Pequena) + 18.0f;
+                    const auto btZ = D2D1::RectF(rx - zw, topBtn, rx, botBtn);
+                    apontando(btZ);
+                    render.retangulo(btZ, tema::cor(0x05070A, 0.84f), 8);
+                    render.contorno(btZ, tema::kVerdeLinha, 8);
+                    render.texto(zStr, btZ, tema::kVerde, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    registrarDica(btZ, L"Resetar zoom (1.0x)");
+                    btResetZoomQuadros.push_back(btZ);
+                    chavesResetZoomQuadros.push_back(q.chave);
+                }
             }
 
             btQuadros.push_back(cela);
@@ -3412,30 +4369,54 @@ void Aplicacao::Interno::desenharAoVivo() {
     const float dir = painel.right - 16;
     btRecolherPainel = D2D1::RectF(painel.right - 44, painel.top + 10, painel.right - 10, painel.top + 44);
     render.retangulo(btRecolherPainel, apontando(btRecolherPainel) ? tema::kPainel3 : tema::kPainel2, 10);
+    registrarDica(btRecolherPainel, painelRecolhido ? L"Expandir painel lateral" : L"Recolher painel lateral");
     if (painelRecolhido) {
-        icone::maximizar(render, btRecolherPainel, tema::kApagado, 14);
-        const auto contador = D2D1::RectF(painel.left + 10, painel.top + 58, painel.right - 10, painel.top + 102);
-        render.retangulo(contador, tema::kVerdeSuave, 12);
-        render.texto(std::to_wstring(aoVivo.size()), contador, tema::kVerde, Fonte::Subtitulo,
+        icone::expandir(render, btRecolherPainel, tema::kApagado, 13.0f);
+        size_t totalPessoas = 1;
+        {
+            std::lock_guard trava(travaPares);
+            totalPessoas += pares.size();
+        }
+        // Duas pastilhas empilhadas com ícone e contador (igual ao SidePanel.tsx).
+        const auto pillStr = D2D1::RectF(painel.left + 10, painel.top + 56, painel.right - 10, painel.top + 104);
+        render.retangulo(pillStr, tema::kPainel2, 12);
+        render.contorno(pillStr, tema::kLinha, 12);
+        icone::monitor(render, D2D1::RectF(pillStr.left, pillStr.top + 4, pillStr.right, pillStr.top + 28),
+                       aoVivo.empty() ? tema::kApagado : tema::kVerde, 15.0f);
+        render.texto(std::to_wstring(aoVivo.size()),
+                     D2D1::RectF(pillStr.left, pillStr.top + 28, pillStr.right, pillStr.bottom - 2),
+                     aoVivo.empty() ? tema::kApagado : tema::kVerde, Fonte::Pequena,
                      DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        const auto pillUsr = D2D1::RectF(painel.left + 10, painel.top + 114, painel.right - 10, painel.top + 162);
+        render.retangulo(pillUsr, tema::kPainel2, 12);
+        render.contorno(pillUsr, tema::kLinha, 12);
+        icone::pessoas(render, D2D1::RectF(pillUsr.left, pillUsr.top + 4, pillUsr.right, pillUsr.top + 28),
+                       tema::kApagado, 15.0f);
+        render.texto(std::to_wstring(totalPessoas),
+                     D2D1::RectF(pillUsr.left, pillUsr.top + 28, pillUsr.right, pillUsr.bottom - 2),
+                     tema::kTexto, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+
         areaRolavel = {};
         btTransmissoes.clear();
         idsTransmissoes.clear();
+        btMutarSidebar.clear();
+        chavesMutarSidebar.clear();
+        btOcultarSidebar.clear();
+        chavesOcultarSidebar.clear();
+        btVolumesSidebar.clear();
+        chavesVolumesSidebar.clear();
         return;
     }
-    icone::minimizar(render, btRecolherPainel, tema::kApagado, 14);
+    icone::encolher(render, btRecolherPainel, tema::kApagado, 13.0f);
 
-    // A área que rola vai do topo do painel até onde os botões começam. Eles
-    // ficam ancorados na base e fora do recorte: botão que rola para fora da
-    // vista é botão que não existe na hora em que se precisa dele.
-    // Cabeçalho do painel, fora do que rola - como o .side-header do Electron.
     render.texto(L"PAINEL DE CONTROLE",
                  D2D1::RectF(esq, painel.top + 14, dir - 36, painel.top + 32), tema::kVerde,
                  Fonte::Pequena);
 
     // Sem botoes no pe, a lista vai ate a base do painel - so o diagnostico,
     // que aparece transmitindo, reserva espaco.
-    const float alturaDiagnostico = transmitindo ? 74.0f : 0.0f;
+    const float alturaDiagnostico = transmitindo ? 92.0f : 0.0f;
     const float topoRolavel = painel.top + 42;
     const float fimRolavel = painel.bottom - 16 - alturaDiagnostico;
 
@@ -3511,6 +4492,11 @@ void Aplicacao::Interno::desenharAoVivo() {
             resumo = std::to_wstring(telasLigadas.size()) +
                      (telasLigadas.size() == 1 ? L" tela" : L" telas");
         }
+        if (!janelasLigadas.empty()) {
+            if (!resumo.empty()) resumo += L", ";
+            resumo += std::to_wstring(janelasLigadas.size()) +
+                      (janelasLigadas.size() == 1 ? L" janela" : L" janelas");
+        }
         const size_t vivas = camerasVivas();
         if (vivas > 0) {
             if (!resumo.empty()) resumo += L" e ";
@@ -3539,6 +4525,12 @@ void Aplicacao::Interno::desenharAoVivo() {
 
         btTransmissoes.clear();
         idsTransmissoes.clear();
+        btMutarSidebar.clear();
+        chavesMutarSidebar.clear();
+        btOcultarSidebar.clear();
+        chavesOcultarSidebar.clear();
+        btVolumesSidebar.clear();
+        chavesVolumesSidebar.clear();
 
         if (aoVivo.empty()) {
             vazio(L"Nenhuma transmissão ativa no momento.");
@@ -3547,16 +4539,17 @@ void Aplicacao::Interno::desenharAoVivo() {
             for (const auto& n : aoVivo) {
                 const float larguraCartao = dir - esq - 20;
                 const float alturaMini = larguraCartao * 9.0f / 16.0f;
-                const auto cartao =
-                    D2D1::RectF(esq + 10, y, dir - 10, y + alturaMini + 28);
+                const float alturaCartao = alturaMini + 54.0f;
+                const auto cartao = D2D1::RectF(esq + 10, y, dir - 10, y + alturaCartao);
                 if (cartao.bottom < areaRolavel.top || cartao.top > areaRolavel.bottom) {
                     btTransmissoes.push_back(cartao);
                     idsTransmissoes.push_back(n.id);
-                    y += alturaMini + 38;
+                    y += alturaCartao + 10.0f;
                     continue;
                 }
 
-                const bool ativo = n.id == noPalco;
+                const bool oculta = streamOculta(n.id);
+                const bool ativo = !oculta && n.id == noPalco;
                 const bool sob = !ativo && sobre(cartao) && sobre(areaRolavel);
                 if (sob) sobreClicavel = true;
 
@@ -3567,33 +4560,101 @@ void Aplicacao::Interno::desenharAoVivo() {
 
                 const auto areaMini = D2D1::RectF(cartao.left + 5, cartao.top + 5,
                                                   cartao.right - 5, cartao.top + alturaMini);
-                render.retangulo(areaMini, tema::kFundo, 8);
+                render.retangulo(areaMini, tema::kFundo, 0.0f);
 
-                // Quem está no palco NÃO é desenhado de novo aqui: o
-                // renderizador guarda, por chave, onde a imagem caiu, e é disso
-                // que a etiqueta em cima do vídeo se serve. Desenhar a mesma
-                // chave duas vezes mandaria a etiqueta para cima do cartão.
-                if (ativo) {
-                    render.miniatura(n.id, n.quadro, areaMini);
+                if (oculta) {
+                    render.texto(L"Prévia oculta", areaMini, tema::kApagado, Fonte::Pequena,
+                                 DWRITE_TEXT_ALIGNMENT_CENTER);
+                } else if (ativo) {
+                    // Igual ao StreamCard.tsx: não desenha o mesmo vídeo duas vezes.
+                    const float mY = (areaMini.top + areaMini.bottom) * 0.5f;
+                    icone::monitor(render, D2D1::RectF(areaMini.left, mY - 20, areaMini.right, mY),
+                                   tema::kVerde, 18.0f);
+                    render.texto(L"Exibindo no palco",
+                                 D2D1::RectF(areaMini.left, mY + 4, areaMini.right, mY + 22),
+                                 tema::kVerde, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
                 } else {
                     render.video(n.id, n.quadro, areaMini);
                 }
 
-                const float recuoNome = ativo ? 26.0f : 11.0f;
+                // Linha 1: Nome + Ocultar (olho) + Mutar (som)
+                const float row1Top = areaMini.bottom + 2.0f;
+                const float row1Bot = row1Top + 24.0f;
+                const float recuoNome = ativo ? 24.0f : 10.0f;
                 if (ativo) {
                     icone::aoVivo(render,
-                                  D2D1::RectF(cartao.left + 10, areaMini.bottom + 1,
-                                              cartao.left + 22, cartao.bottom - 3),
+                                  D2D1::RectF(cartao.left + 9, row1Top, cartao.left + 20, row1Bot),
                                   tema::kVerde);
                 }
                 render.texto(n.nome,
-                             D2D1::RectF(cartao.left + recuoNome, areaMini.bottom + 1,
-                                         cartao.right - 11, cartao.bottom - 3),
-                             ativo ? tema::kVerde : tema::kTexto, Fonte::Pequena);
+                             D2D1::RectF(cartao.left + recuoNome, row1Top, cartao.right - 58, row1Bot),
+                             ativo ? tema::kVerde : (oculta ? tema::kApagado : tema::kTexto),
+                             Fonte::Pequena);
+
+                // Botão Ocultar/Mostrar
+                const auto btOc = D2D1::RectF(cartao.right - 54, row1Top + 1,
+                                              cartao.right - 32, row1Bot - 1);
+                const bool sobOc = sobre(btOc) && sobre(areaRolavel);
+                if (sobOc) {
+                    sobreClicavel = true;
+                    registrarDica(btOc, oculta ? L"Mostrar prévia no palco"
+                                               : L"Ocultar prévia do palco");
+                }
+                if (oculta || sobOc) {
+                    render.retangulo(btOc, oculta ? tema::kAzulSuave : tema::kPainel3, 6);
+                }
+                icone::olho(render, btOc, oculta ? tema::kAzul : tema::kApagado, oculta, 11.0f);
+                btOcultarSidebar.push_back(btOc);
+                chavesOcultarSidebar.push_back(n.id);
+
+                // Botão Mute por stream
+                const bool mutado = streamMutada(n.id);
+                const auto btMut = D2D1::RectF(cartao.right - 28, row1Top + 1,
+                                               cartao.right - 6, row1Bot - 1);
+                const bool sobMut = sobre(btMut) && sobre(areaRolavel);
+                if (sobMut) {
+                    sobreClicavel = true;
+                    registrarDica(btMut, mutado ? L"Ativar áudio desta transmissão"
+                                                : L"Silenciar esta transmissão");
+                }
+                if (mutado || sobMut) {
+                    render.retangulo(btMut, mutado ? tema::cor(0xFF4D5A, 0.22f) : tema::kPainel3, 6);
+                }
+                icone::som(render, btMut, mutado ? tema::kVermelho : tema::kApagado, mutado, 11.0f);
+                btMutarSidebar.push_back(btMut);
+                chavesMutarSidebar.push_back(n.id);
+
+                // Linha 2: Slider de volume individual (0-100%)
+                const int volPct = volumeStream(n.id);
+                const float row2Top = row1Bot + 2.0f;
+                const float row2Bot = cartao.bottom - 4.0f;
+                const auto sliderArea = D2D1::RectF(cartao.left + 10, row2Top,
+                                                    cartao.right - 44, row2Bot);
+                if (sobre(sliderArea) && sobre(areaRolavel)) sobreClicavel = true;
+                const float trY = (sliderArea.top + sliderArea.bottom) * 0.5f - 2.0f;
+                render.retangulo(D2D1::RectF(sliderArea.left, trY, sliderArea.right, trY + 4.0f),
+                                 tema::kLinha, 2.0f);
+                const float fracV = static_cast<float>(mutado ? 0 : volPct) / 100.0f;
+                const float ateV = sliderArea.left + (sliderArea.right - sliderArea.left) * fracV;
+                if (ateV > sliderArea.left) {
+                    render.retangulo(D2D1::RectF(sliderArea.left, trY, ateV, trY + 4.0f),
+                                     mutado ? tema::kApagado : tema::kVerde, 2.0f);
+                }
+                const float cxV = (std::max)(sliderArea.left + 5.0f,
+                                             (std::min)(sliderArea.right - 5.0f, ateV));
+                render.retangulo(D2D1::RectF(cxV - 5.0f, trY - 3.0f, cxV + 5.0f, trY + 7.0f),
+                                 tema::kTexto, 5.0f);
+                render.texto(std::to_wstring(mutado ? 0 : volPct) + L"%",
+                             D2D1::RectF(cartao.right - 40, row2Top, cartao.right - 8, row2Bot),
+                             mutado ? tema::kVermelho : tema::kApagado, Fonte::Pequena,
+                             DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+                btVolumesSidebar.push_back(sliderArea);
+                chavesVolumesSidebar.push_back(n.id);
 
                 btTransmissoes.push_back(cartao);
                 idsTransmissoes.push_back(n.id);
-                y += alturaMini + 38;
+                y += alturaCartao + 10.0f;
             }
             y -= 10;
         }
@@ -3723,53 +4784,41 @@ void Aplicacao::Interno::desenharAoVivo() {
     // são o mesmo - e duas portas lado a lado é pergunta, não interface. Ficou
     // a barra, que é onde o Electron os põe.
     if (!transmitindo) return;
-    if (!transmitindo) return;
 
-    // Diagnóstico: três linhas, e só o que muda de verdade enquanto se
-    // transmite. A versão anterior tinha oito linhas de rótulo e valor - era
-    // mais alta que a lista de participantes e ninguém lia.
-    float d = painel.bottom - 62;
-    auto info = [&](const std::wstring& rotulo, const std::wstring& valor,
-                    const D2D1_COLOR_F& cor) {
-        render.texto(rotulo, D2D1::RectF(esq, d, dir, d + 16), tema::kApagado, Fonte::Pequena);
-        render.texto(valor, D2D1::RectF(esq, d, dir, d + 16), cor, Fonte::Pequena,
+    // Resumo simples no pé do painel (sem jargão técnico).
+    float d = painel.bottom - 54;
+    auto infoLinha = [&](const std::wstring& rotulo, const std::wstring& valor,
+                         const D2D1_COLOR_F& cor) {
+        render.texto(rotulo, D2D1::RectF(esq, d, dir, d + 18), tema::kApagado, Fonte::Pequena);
+        render.texto(valor, D2D1::RectF(esq, d, dir, d + 18), cor, Fonte::Pequena,
                      DWRITE_TEXT_ALIGNMENT_TRAILING);
-        d += 17;
+        d += 20;
     };
 
-    render.linha(esq, painel.bottom - 74, dir, painel.bottom - 74, tema::kLinha);
+    render.linha(esq, painel.bottom - 64, dir, painel.bottom - 64, tema::kLinha);
 
     wchar_t buffer[64];
-    ::swprintf_s(buffer, L"%.0f/s  ·  %s", fps,
-                 encoder.porHardware() ? L"GPU" : L"CPU");
-    info(L"captura", buffer, encoder.porHardware() ? tema::kVerde : tema::kApagado);
+    ::swprintf_s(buffer, L"%s  ·  %.0f fps", kQualidades[qualidadeEscolhida].rotulo, fps);
+    infoLinha(L"Vídeo", buffer, tema::kVerde);
 
-    size_t abertas = 0;
-    std::wstring estadoMidia = L"sem ninguem";
-    std::wstring caminhosMidia;
-    {
-        std::lock_guard trava(travaConexoes);
-        for (auto& [id, c] : conexoes) {
-            if (c->pronto()) ++abertas;
-        }
-        if (!conexoes.empty()) {
-            ::swprintf_s(buffer, L"%zu/%zu", abertas, conexoes.size());
-            estadoMidia = abertas > 0 ? buffer : paraW(conexoes.begin()->second->estado());
-            caminhosMidia = paraW(conexoes.begin()->second->caminhos());
+    std::wstring estadoAudio = L"Desligado";
+    D2D1_COLOR_F corAudio = tema::kApagado;
+    if (audioLigado) {
+        if (audio.ativo()) {
+            if (config.modoWhitelistAudio && !config.appAudioUnico.empty()) {
+                estadoAudio = L"Só " + nomeAmigavelApp(config.appAudioUnico);
+            } else if (audio.modoInclusao()) {
+                estadoAudio = L"Só a janela";
+            } else {
+                estadoAudio = L"Tudo, menos Discord";
+            }
+            corAudio = tema::kVerde;
+        } else {
+            estadoAudio = L"Indisponível";
+            corAudio = tema::kVermelho;
         }
     }
-    info(L"conexao", estadoMidia, abertas > 0 ? tema::kVerde : tema::kApagado);
-
-    // Sem caminho público nem retransmitido, quem está fora da sua rede não
-    // recebe nada - e essa é a informação que faltava quando a conexão ficava
-    // presa em "procurando caminho".
-    if (!caminhosMidia.empty()) {
-        const bool soLocal = caminhosMidia == L"local";
-        info(L"caminho", caminhosMidia, soLocal ? tema::kVermelho : tema::kApagado);
-    } else {
-        info(L"audio", audio.pidExcluido() ? L"sem o Discord" : L"tudo",
-             audio.ativo() ? tema::kVerde : tema::kApagado);
-    }
+    infoLinha(L"Som", estadoAudio, corAudio);
 }
 
 
@@ -3780,17 +4829,25 @@ void Aplicacao::Interno::abrirModal() {
     abaModal = 0;
     rolagemModal = 0;
     alturaConteudoModal = 0;
+
+    // Atualiza câmeras e janelas disponíveis ao abrir o modal.
+    cameras = CameraCapture::listar();
+    janelasDisponiveis = WindowCapture::listar(janela);
+
     telasNoModal = telasLigadas;
+    janelasNoModal.clear();
+    for (HWND h : janelasLigadas) {
+        if (::IsWindow(h)) janelasNoModal.push_back(h);
+    }
     camerasNoModal = camerasEscolhidas;
-    audioNoModal = audioLigado;
+    modoAudioNoModal = !audioLigado ? 2 : (config.modoWhitelistAudio ? 1 : 0);
+    appAudioNoModal = config.appAudioUnico;
+    appsRodando = listarAppsEmExecucao();
+    if (modoAudioNoModal == 1 && appAudioNoModal.empty() && !appsRodando.empty()) {
+        appAudioNoModal = appsRodando[0];
+    }
     qualidadeNoModal = qualidadeEscolhida;
 
-    // Miniatura ao vivo de cada monitor.
-    //
-    // Duplicar um monitor não acende nada nem aparece para ninguém - dá para
-    // abrir todas enquanto o modal está aberto e ver de verdade o que há em
-    // cada tela antes de escolher. É o que a janela do Electron faz, e sem isso
-    // a escolha vira adivinhação entre "Monitor 1" e "Monitor 2".
     previasDoModal.clear();
     quadrosDoModal.clear();
     previasDoModal.resize(monitores.size());
@@ -3802,6 +4859,10 @@ void Aplicacao::Interno::abrirModal() {
             previasDoModal[i] = std::move(captura);
         }
     }
+
+    previasJanelasModal.clear();
+    previasJanelasModal.resize(janelasDisponiveis.size());
+    ultimaPreviaJanela = {};
 }
 
 void Aplicacao::Interno::fecharModal() {
@@ -3814,28 +4875,35 @@ void Aplicacao::Interno::fecharModal() {
     for (size_t i = 0; i < monitores.size(); ++i) {
         render.esquecerVideo("modal:" + std::to_string(i));
     }
+    for (auto& j : previasJanelasModal) {
+        if (j) j->parar();
+    }
+    previasJanelasModal.clear();
+    for (size_t i = 0; i < janelasDisponiveis.size(); ++i) {
+        render.esquecerVideo("modalwin:" + std::to_string(i));
+    }
 }
 
 void Aplicacao::Interno::confirmarModal() {
     telasLigadas = telasNoModal;
     std::sort(telasLigadas.begin(), telasLigadas.end());
+    janelasLigadas = janelasNoModal;
     qualidadeEscolhida = qualidadeNoModal;
-    audioLigado = audioNoModal;
+    audioLigado = (modoAudioNoModal != 2);
+    config.modoWhitelistAudio = (modoAudioNoModal == 1);
+    if (modoAudioNoModal == 1) {
+        config.appAudioUnico = appAudioNoModal;
+    }
 
     config.telas = telasLigadas;
     config.qualidade = qualidadeEscolhida;
     config.audio = audioLigado;
 
-    // O dispositivo D3D vem de um monitor, mesmo quando ele não vai no ar. Só
-    // precisa trocar quando o que ele usa deixou de existir na lista - e essa é
-    // a operação cara, que refaz encoder, decodificador e interface.
     const bool precisaTrocarDono = !telasLigadas.empty() && !telaLigada(monitorEscolhido);
     const int novoDono = telasLigadas.empty() ? monitorEscolhido : telasLigadas.front();
 
     fecharModal();
 
-    // As câmeras primeiro: aplicarCameras já salva e refaz o encode, e na ordem
-    // contrária o encode seria refeito duas vezes.
     aplicarCameras(camerasNoModal);
 
     if (precisaTrocarDono) {
@@ -3846,79 +4914,100 @@ void Aplicacao::Interno::confirmarModal() {
         config.salvar();
     }
 
-    // Confirmar com algo marcado e fora do ar é o mesmo que apertar
-    // TRANSMITIR - é para isso que a pessoa abriu esta janela.
-    if (!transmitindo && (!telasLigadas.empty() || !camerasEscolhidas.empty())) {
+    if (!transmitindo &&
+        (!telasLigadas.empty() || !janelasLigadas.empty() || !camerasEscolhidas.empty())) {
         comecarTransmissao();
     }
 }
 
-// Mantém as miniaturas do modal vivas: uma cópia por monitor por quadro, e só
-// enquanto ele está aberto.
+// Mantém as miniaturas do modal vivas: uma cópia por monitor por quadro, e
+// miniaturas de janelas atualizadas periodicamente enquanto na aba Janelas.
 void Aplicacao::Interno::bombearPreviasDoModal() {
-    for (size_t i = 0; i < previasDoModal.size(); ++i) {
-        auto& captura = previasDoModal[i];
-        if (!captura) continue;
+    if (modal != Modal::Fonte) return;
 
-        QuadroCapturado quadro;
-        const auto estado = captura->proximoQuadro(0, quadro);
-        if (estado == ResultadoQuadro::PrecisaReiniciar) {
-            captura->reiniciar();
-            continue;
+    if (abaModal == 0) {
+        for (size_t i = 0; i < previasDoModal.size(); ++i) {
+            auto& captura = previasDoModal[i];
+            if (!captura) continue;
+
+            QuadroCapturado quadro;
+            const auto estado = captura->proximoQuadro(0, quadro);
+            if (estado == ResultadoQuadro::PrecisaReiniciar) {
+                captura->reiniciar();
+                continue;
+            }
+            if (estado != ResultadoQuadro::Ok || !quadro.textura) continue;
+
+            D3D11_TEXTURE2D_DESC origem{};
+            quadro.textura->GetDesc(&origem);
+            if (quadrosDoModal[i]) {
+                D3D11_TEXTURE2D_DESC atual{};
+                quadrosDoModal[i]->GetDesc(&atual);
+                if (atual.Width != origem.Width || atual.Height != origem.Height) {
+                    quadrosDoModal[i].Reset();
+                }
+            }
+            if (!quadrosDoModal[i]) {
+                D3D11_TEXTURE2D_DESC nova = origem;
+                nova.Usage = D3D11_USAGE_DEFAULT;
+                nova.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                nova.CPUAccessFlags = 0;
+                nova.MiscFlags = 0;
+                nova.MipLevels = 1;
+                nova.ArraySize = 1;
+                tela.dispositivo()->CreateTexture2D(&nova, nullptr, &quadrosDoModal[i]);
+            }
+            if (quadrosDoModal[i]) {
+                tela.contexto()->CopyResource(quadrosDoModal[i].Get(), quadro.textura);
+            }
+            captura->liberarQuadro();
         }
-        if (estado != ResultadoQuadro::Ok || !quadro.textura) continue;
+    } else if (abaModal == 1) {
+        const auto agora = std::chrono::steady_clock::now();
+        if (agora - ultimaPreviaJanela < std::chrono::milliseconds(500)) return;
+        ultimaPreviaJanela = agora;
 
-        D3D11_TEXTURE2D_DESC origem{};
-        quadro.textura->GetDesc(&origem);
-        if (quadrosDoModal[i]) {
-            D3D11_TEXTURE2D_DESC atual{};
-            quadrosDoModal[i]->GetDesc(&atual);
-            if (atual.Width != origem.Width || atual.Height != origem.Height) {
-                quadrosDoModal[i].Reset();
+        if (previasJanelasModal.size() != janelasDisponiveis.size()) {
+            previasJanelasModal.resize(janelasDisponiveis.size());
+        }
+        const size_t limite = (std::min)(janelasDisponiveis.size(), static_cast<size_t>(16));
+        for (size_t i = 0; i < limite; ++i) {
+            if (!previasJanelasModal[i]) {
+                auto cap = std::make_unique<WindowCapture>();
+                if (cap->iniciar(janelasDisponiveis[i].hwnd, tela.dispositivo(), tela.contexto())) {
+                    previasJanelasModal[i] = std::move(cap);
+                }
+            } else {
+                previasJanelasModal[i]->capturarQuadro();
             }
         }
-        if (!quadrosDoModal[i]) {
-            D3D11_TEXTURE2D_DESC nova = origem;
-            nova.Usage = D3D11_USAGE_DEFAULT;
-            nova.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            nova.CPUAccessFlags = 0;
-            nova.MiscFlags = 0;
-            nova.MipLevels = 1;
-            nova.ArraySize = 1;
-            tela.dispositivo()->CreateTexture2D(&nova, nullptr, &quadrosDoModal[i]);
-        }
-        if (quadrosDoModal[i]) {
-            tela.contexto()->CopyResource(quadrosDoModal[i].Get(), quadro.textura);
-        }
-        captura->liberarQuadro();
     }
 }
 
-// A janela de escolher o que transmitir.
-//
-// Medidas e cores saíram do .picker-modal do cliente em Electron, uma a uma:
-// largura de 540, cantos de 24, cabeçalho e abas separados por linha, corpo em
-// grade de dois, interruptor de som no pé e um botão verde de largura cheia.
 void Aplicacao::Interno::desenharModal() {
-    // O pé tem altura fixa porque o conteúdo dele é fixo: rótulo, pastilhas de
-    // qualidade, interruptor de som e o botão. Ele estava em 152 e o botão caía
-    // POR CIMA do interruptor - dá para ver na janela: "MARQUE PELO MENOS UM"
-    // escrito em cima de "Mandar o som do computador junto".
-    //
-    //   14 rótulo + 20 até as pastilhas + 30 pastilhas
-    // + 42 respiro + 44 interruptor
-    // + 18 respiro + 42 botão + 18 margem
-    const float alturaPe = 198;
+    // Pé: 6 qualidades (2x3) + seletor simples de som (3 modos + chips se "Só um programa") + confirmar.
+    const float alturaPe = (modoAudioNoModal == 1) ? 286.0f : 244.0f;
+
+    if (cameras.empty() && abaModal == 2) abaModal = 0;
+
+    std::vector<std::wstring> abas = {
+        L"Telas (" + std::to_wstring(monitores.size()) + L")",
+        L"Janelas (" + std::to_wstring(janelasDisponiveis.size()) + L")",
+    };
+    if (!cameras.empty()) {
+        abas.push_back(L"Câmeras (" + std::to_wstring(cameras.size()) + L")");
+    }
 
     std::vector<D2D1_RECT_F> areasDasAbas;
     const auto moldura = desenharMoldura(
-        0, L"Escolha o que transmitir", L"Suas telas e suas câmeras. Dá para marcar mais de uma.",
-        alturaPe, {L"Telas (" + std::to_wstring(monitores.size()) + L")",
-                   L"Câmeras (" + std::to_wstring(cameras.size()) + L")"},
-        abaModal, areasDasAbas);
+        0, L"Escolha o que transmitir",
+        cameras.empty() ? L"Escolha uma tela inteira ou uma janela específica."
+                        : L"Telas, janelas e câmeras. Dá para marcar mais de uma.",
+        alturaPe, abas, abaModal, areasDasAbas);
 
-    btAbaTelas = areasDasAbas[0];
-    btAbaCameras = areasDasAbas[1];
+    btAbaTelas = areasDasAbas.size() > 0 ? areasDasAbas[0] : D2D1_RECT_F{};
+    btAbaJanelas = areasDasAbas.size() > 1 ? areasDasAbas[1] : D2D1_RECT_F{};
+    btAbaCameras = areasDasAbas.size() > 2 ? areasDasAbas[2] : D2D1_RECT_F{};
 
     const float x = moldura.cartao.left;
     const float largModal = moldura.cartao.right - moldura.cartao.left;
@@ -3928,50 +5017,84 @@ void Aplicacao::Interno::desenharModal() {
     const float topoPe = basePe - alturaPe;
     render.linha(x, topoPe, x + largModal, topoPe, tema::kLinha);
 
-    float qy = topoPe + 14;
+    float qy = topoPe + 12;
     render.texto(L"QUALIDADE", D2D1::RectF(x + 20, qy, x + largModal - 20, qy + 14), tema::kApagado,
                  Fonte::Pequena);
-    qy += 20;
+    qy += 18;
     btQualidades.clear();
-    float qx = x + 20;
+    const float largUtilQ = largModal - 40.0f;
+    const float largPillQ = (largUtilQ - 16.0f) / 3.0f;
     for (size_t i = 0; i < std::size(kQualidades); ++i) {
-        const std::wstring rotulo = kQualidades[i].rotulo;
-        const float largura = render.larguraDoTexto(rotulo, Fonte::Pequena) + 26;
-        const auto area = D2D1::RectF(qx, qy, qx + largura, qy + 30);
+        const size_t col = i % 3;
+        const size_t lin = i / 3;
+        const float px = x + 20.0f + static_cast<float>(col) * (largPillQ + 8.0f);
+        const float py = qy + static_cast<float>(lin) * 32.0f;
+        const auto area = D2D1::RectF(px, py, px + largPillQ, py + 26.0f);
         const bool ativa = static_cast<int>(i) == qualidadeNoModal;
         const bool sob = !ativa && apontando(area);
         render.retangulo(area, ativa ? tema::kVerdeSuave : (sob ? tema::kPainel3 : tema::kPainel2),
-                         9);
-        if (ativa) render.contorno(area, tema::kVerdeLinha, 9);
-        render.texto(rotulo, area, ativa ? tema::kVerde : tema::kTexto, Fonte::Pequena,
-                     DWRITE_TEXT_ALIGNMENT_CENTER);
+                         8);
+        if (ativa) render.contorno(area, tema::kVerdeLinha, 8);
+        else render.contorno(area, tema::kLinha, 8);
+        render.texto(kQualidades[i].rotulo, area, ativa ? tema::kVerde : tema::kTexto,
+                     Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
         btQualidades.push_back(area);
-        qx += largura + 8;
     }
 
-    // Som do sistema, no mesmo desenho do .check-row do Electron.
-    const float ay = qy + 42;
-    btModalAudio = D2D1::RectF(x + 20, ay, x + largModal - 20, ay + 44);
-    render.retangulo(btModalAudio, apontando(btModalAudio) ? tema::kPainel3 : tema::kPainel2, 12);
-    render.contorno(btModalAudio, tema::kLinha, 12);
-    {
-        const float tl = btModalAudio.left + 14;
-        const float tt = btModalAudio.top + 10;
-        render.retangulo(D2D1::RectF(tl, tt, tl + 44, tt + 24),
-                         audioNoModal ? tema::kVerde : tema::kLinha, 12);
-        const float bola = audioNoModal ? tl + 23 : tl + 3;
-        render.retangulo(D2D1::RectF(bola, tt + 3, bola + 18, tt + 21), tema::kTexto, 9);
+    // Seletor simples de som (3 modos humanos)
+    float ay = qy + 70.0f;
+    render.texto(L"SOM DA TRANSMISSÃO", D2D1::RectF(x + 20, ay, x + largModal - 20, ay + 14),
+                 tema::kApagado, Fonte::Pequena);
+    ay += 18.0f;
+    const wchar_t* rotulosSom[3] = {L"Tudo, menos Discord", L"Só um programa", L"Sem som"};
+    const float largModo = (largUtilQ - 12.0f) / 3.0f;
+    for (int m = 0; m < 3; ++m) {
+        const float mx = x + 20.0f + static_cast<float>(m) * (largModo + 6.0f);
+        btModalModoAudio[m] = D2D1::RectF(mx, ay, mx + largModo, ay + 30.0f);
+        const bool ativo = (modoAudioNoModal == m);
+        const bool sob = !ativo && apontando(btModalModoAudio[m]);
+        render.retangulo(btModalModoAudio[m],
+                         ativo ? (m == 2 ? tema::kVermelhoSuave : tema::kVerdeSuave)
+                               : (sob ? tema::kPainel3 : tema::kPainel2),
+                         8);
+        render.contorno(btModalModoAudio[m],
+                        ativo ? (m == 2 ? tema::kVermelhoLinha : tema::kVerdeLinha) : tema::kLinha,
+                        8);
+        render.texto(rotulosSom[m], btModalModoAudio[m],
+                     ativo ? (m == 2 ? tema::kVermelho : tema::kVerde) : tema::kTexto,
+                     Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
-    render.texto(L"Mandar o som do computador junto",
-                 D2D1::RectF(btModalAudio.left + 74, btModalAudio.top, btModalAudio.right - 14,
-                             btModalAudio.bottom),
-                 tema::kTexto, Fonte::Pequena);
+    ay += 36.0f;
 
-    const int marcadas = static_cast<int>(telasNoModal.size() + camerasNoModal.size());
-    // Ancorado ABAIXO do interruptor, e não medido de baixo para cima: era daí
-    // que vinha a sobreposição.
-    btModalConfirmar =
-        D2D1::RectF(x + 20, btModalAudio.bottom + 18, x + largModal - 20, btModalAudio.bottom + 60);
+    btModalAppsAudio.clear();
+    if (modoAudioNoModal == 1) {
+        float cx = x + 20.0f;
+        const float maxRight = x + largModal - 20.0f;
+        const size_t maxChips = (std::min)(appsRodando.size(), static_cast<size_t>(10));
+        for (size_t i = 0; i < maxChips; ++i) {
+            const std::wstring wapp = nomeAmigavelApp(appsRodando[i]);
+            const float wChip = render.larguraDoTexto(wapp, Fonte::Pequena) + 18.0f;
+            if (cx + wChip > maxRight) break;
+            const auto chip = D2D1::RectF(cx, ay, cx + wChip, ay + 26.0f);
+            const bool sel = (appAudioNoModal == appsRodando[i]);
+            const bool sob = !sel && apontando(chip);
+            render.retangulo(chip, sel ? tema::kAzulSuave : (sob ? tema::kPainel3 : tema::kPainel2), 7);
+            render.contorno(chip, sel ? tema::kAzulLinha : tema::kLinha, 7);
+            render.texto(wapp, chip, sel ? tema::kAzul : tema::kTexto, Fonte::Pequena,
+                         DWRITE_TEXT_ALIGNMENT_CENTER);
+            btModalAppsAudio.push_back(chip);
+            cx += wChip + 6.0f;
+        }
+        if (appsRodando.empty()) {
+            render.texto(L"Abra um programa com som (ex: Edge, Chrome, Spotify).",
+                         D2D1::RectF(x + 20, ay, maxRight, ay + 26.0f), tema::kApagado, Fonte::Pequena);
+        }
+        ay += 34.0f;
+    }
+
+    const int marcadas =
+        static_cast<int>(telasNoModal.size() + janelasNoModal.size() + camerasNoModal.size());
+    btModalConfirmar = D2D1::RectF(x + 20, ay + 6.0f, x + largModal - 20, ay + 48.0f);
     const bool podeConfirmar = marcadas > 0;
     render.retangulo(btModalConfirmar,
                      podeConfirmar
@@ -4002,10 +5125,6 @@ void Aplicacao::Interno::desenharModal() {
 
     // ---- corpo: a grade de cartões
     const auto corpo = moldura.corpo;
-
-    // A grade rola: numa janela baixa, ou com muitas câmeras, ela não cabe. O
-    // limite vem da medida do quadro anterior, pelo mesmo motivo do painel -
-    // medir e limitar no mesmo quadro daria um solavanco a cada roda.
     areaRolavelModal = corpo;
     const float visivelModal = corpo.bottom - corpo.top;
     const float limiteModal =
@@ -4034,7 +5153,7 @@ void Aplicacao::Interno::desenharModal() {
 
         const auto areaMini =
             D2D1::RectF(area.left + 8, area.top + 8, area.right - 8, area.top + 8 + altMini);
-        render.retangulo(areaMini, tema::kFundo, 8);
+        render.retangulo(areaMini, tema::kFundo, 0.0f);
         if (imagem || render.temQuadro(chave)) {
             render.video(chave, imagem, areaMini);
         } else {
@@ -4042,8 +5161,6 @@ void Aplicacao::Interno::desenharModal() {
                          DWRITE_TEXT_ALIGNMENT_CENTER);
         }
 
-        // A marca de escolhido fica SOBRE a miniatura: é da imagem que se está
-        // falando, e no canto do cartão ela competiria com o nome.
         const auto marca =
             D2D1::RectF(areaMini.right - 28, areaMini.top + 6, areaMini.right - 6, areaMini.top + 28);
         render.retangulo(marca, marcado ? tema::kVerde : tema::kSombraModal, 11);
@@ -4083,11 +5200,28 @@ void Aplicacao::Interno::desenharModal() {
                        std::to_wstring(monitores[i].altura),
                    marcada, "modal:" + std::to_string(i), imagem);
         }
-    } else if (cameras.empty()) {
-        render.texto(L"Nenhuma câmera encontrada neste computador.",
-                     D2D1::RectF(corpo.left, corpo.top + 20, corpo.right, corpo.top + 44),
-                     tema::kApagado, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
-    } else {
+    } else if (abaModal == 1) {
+        if (janelasDisponiveis.empty()) {
+            render.texto(L"Nenhuma janela aberta disponível para captura.",
+                         D2D1::RectF(corpo.left, corpo.top + 20, corpo.right, corpo.top + 44),
+                         tema::kApagado, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+        } else {
+            for (size_t i = 0; i < janelasDisponiveis.size(); ++i) {
+                const auto& j = janelasDisponiveis[i];
+                const bool marcada =
+                    std::find(janelasNoModal.begin(), janelasNoModal.end(), j.hwnd) !=
+                    janelasNoModal.end();
+                ID3D11Texture2D* imagem =
+                    (i < previasJanelasModal.size() && previasJanelasModal[i])
+                        ? previasJanelasModal[i]->capturarQuadro()
+                        : nullptr;
+                std::wstring det = paraW(j.processo);
+                if (!det.empty()) det += L" · ";
+                det += std::to_wstring(j.largura) + L"×" + std::to_wstring(j.altura);
+                cartao(paraW(j.titulo), det, marcada, "modalwin:" + std::to_string(i), imagem);
+            }
+        }
+    } else if (!cameras.empty()) {
         for (const auto& c : cameras) {
             const bool marcada = std::find(camerasNoModal.begin(), camerasNoModal.end(), c.id) !=
                                  camerasNoModal.end();
@@ -4099,14 +5233,11 @@ void Aplicacao::Interno::desenharModal() {
         }
     }
 
-    // Se a última fileira ficou pela metade, ela ainda ocupa altura.
     if (coluna != 0) cy += altCartao + 12;
     alturaConteudoModal = (cy + rolagemModal) - corpo.top;
 
     render.soltarRecorte();
 
-    // Trilho de rolagem, fininho e encostado na borda: ele existe para dizer
-    // "há mais coisa aqui embaixo", não para ser agarrado.
     if (alturaConteudoModal > visivelModal) {
         const float fracao = visivelModal / alturaConteudoModal;
         const float alturaPolegar = visivelModal * fracao;
@@ -4198,27 +5329,34 @@ Aplicacao::Interno::MolduraModal Aplicacao::Interno::desenharMoldura(
 void Aplicacao::Interno::abrirConfig() {
     modal = Modal::Config;
     abaConfig = 0;
+    rolagemConfig = 0;
+    alturaConteudoConfig = 0;
     campoNome.valor = paraW(config.nome);
     campoServidor.valor = paraW(config.servidor);
     campoSala.valor = paraW(config.sala);
+    campoNovoApp.valor.clear();
+    campoNovoServidor.valor.clear();
+    campoNovaSala.valor = L"call1";
+    campoNovoApelido.valor.clear();
+    appsRodando = listarAppsEmExecucao();
     avisoConfig.clear();
 }
 
-// Configuração: conexão e servidores salvos.
-//
-// Sem a aba Hospedar do Electron. Lá ela sobe o servidor num processo filho do
-// Node; aqui não há esse processo, e mostrar um botão que nunca funciona é pior
-// do que não mostrar - é a mesma regra que o próprio Electron usa para esconder
-// a aba no navegador.
 void Aplicacao::Interno::desenharConfig() {
     std::vector<D2D1_RECT_F> areasDasAbas;
     const float alturaPe = 76;
-    const auto moldura = desenharMoldura(1, L"Configuração",
-                                         L"Conexão e servidores salvos.", alturaPe,
-                                         {L"Conexão", L"Servidores", L"Diagnóstico"}, abaConfig, areasDasAbas);
+    const auto moldura = desenharMoldura(
+        1, L"Configurações", L"Conexão, som, servidores e hospedagem local.", alturaPe,
+        {L"Conexão", L"Som", L"Servidores", L"Hospedar", L"Diagnóstico"}, abaConfig, areasDasAbas);
     btAbasConfig = areasDasAbas;
 
     const auto& corpo = moldura.corpo;
+    areaRolavelConfig = corpo;
+    const float visivelConfig = corpo.bottom - corpo.top;
+    const float limiteConfig =
+        alturaConteudoConfig > visivelConfig ? alturaConteudoConfig - visivelConfig : 0.0f;
+    if (rolagemConfig > limiteConfig) rolagemConfig = limiteConfig;
+    if (rolagemConfig < 0) rolagemConfig = 0;
 
     // Pé: um botão só, de largura cheia, como o "Concluir" do Electron.
     btConfigConcluir = D2D1::RectF(corpo.left, moldura.basePe - 60, corpo.right,
@@ -4242,7 +5380,7 @@ void Aplicacao::Interno::desenharConfig() {
     }
 
     render.recortar(corpo);
-    float y = corpo.top;
+    float y = corpo.top - rolagemConfig;
 
     auto rotulo = [&](const wchar_t* texto) {
         render.texto(texto, D2D1::RectF(corpo.left, y, corpo.right, y + 14), tema::kApagado,
@@ -4266,7 +5404,6 @@ void Aplicacao::Interno::desenharConfig() {
         desenharCampoSimples(campoSala);
         y += 60;
 
-        // Dois botões lado a lado, como no ConnectionTab do Electron.
         const float meio = (corpo.left + corpo.right) / 2;
         btSalvarPadrao = D2D1::RectF(corpo.left, y, meio - 5, y + 40);
         btRestaurar = D2D1::RectF(meio + 5, y, corpo.right, y + 40);
@@ -4289,13 +5426,6 @@ void Aplicacao::Interno::desenharConfig() {
             y += 24;
         }
 
-        // O aviso do servidor mora AQUI, e só aqui.
-        //
-        // Ele ocupava uma faixa larga no pé da janela inteira, no cliente em
-        // Electron, enquanto ninguém estivesse conectado - bem na hora em que a
-        // pessoa está olhando o palco vazio tentando entender o que fazer. O
-        // lugar dele é ao lado do campo do servidor, que é o momento em que se
-        // escolhe em quem confiar.
         y += 8;
         render.linha(corpo.left, y, corpo.right, y, tema::kLinha);
         y += 14;
@@ -4310,44 +5440,323 @@ void Aplicacao::Interno::desenharConfig() {
                      Fonte::Pequena);
         y += 64;
     } else if (abaConfig == 1) {
+        // ---- Aba Som: 3 modos simples e humanos (sem jargão técnico)
+        rotulo(L"QUAL SOM VOCÊ QUER TRANSMITIR?");
+        const float largM = (corpo.right - corpo.left - 12.0f) / 3.0f;
+        btModoBlacklist = D2D1::RectF(corpo.left, y, corpo.left + largM, y + 36);
+        btModoWhitelist = D2D1::RectF(btModoBlacklist.right + 6, y, btModoBlacklist.right + 6 + largM, y + 36);
+        btModoSemSom = D2D1::RectF(btModoWhitelist.right + 6, y, corpo.right, y + 36);
+
+        const bool m0 = audioLigado && !config.modoWhitelistAudio;
+        const bool m1 = audioLigado && config.modoWhitelistAudio;
+        const bool m2 = !audioLigado;
+
+        render.retangulo(btModoBlacklist, m0 ? tema::kVerdeSuave : (apontando(btModoBlacklist) ? tema::kPainel3 : tema::kPainel2), 9);
+        render.contorno(btModoBlacklist, m0 ? tema::kVerdeLinha : tema::kLinha, 9);
+        render.texto(L"Tudo, menos Discord", btModoBlacklist, m0 ? tema::kVerde : tema::kTexto, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        render.retangulo(btModoWhitelist, m1 ? tema::kAzulSuave : (apontando(btModoWhitelist) ? tema::kPainel3 : tema::kPainel2), 9);
+        render.contorno(btModoWhitelist, m1 ? tema::kAzulLinha : tema::kLinha, 9);
+        render.texto(L"Só um programa", btModoWhitelist, m1 ? tema::kAzul : tema::kTexto, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        render.retangulo(btModoSemSom, m2 ? tema::kVermelhoSuave : (apontando(btModoSemSom) ? tema::kPainel3 : tema::kPainel2), 9);
+        render.contorno(btModoSemSom, m2 ? tema::kVermelhoLinha : tema::kLinha, 9);
+        render.texto(L"Sem som", btModoSemSom, m2 ? tema::kVermelho : tema::kTexto, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+        y += 48;
+
+        btRemoverAppExcluido.clear();
+        if (m1) {
+            std::wstring selTexto = config.appAudioUnico.empty()
+                ? L"Nenhum escolhido ainda — clique em um programa abaixo."
+                : (L"Transmitindo o som de: " + nomeAmigavelApp(config.appAudioUnico));
+            render.texto(selTexto, D2D1::RectF(corpo.left, y, corpo.right, y + 22),
+                         config.appAudioUnico.empty() ? tema::kApagado : tema::kAzul, Fonte::Pequena);
+            y += 30;
+        } else if (m0) {
+            rotulo(L"PROGRAMAS QUE NÃO ENTRAM NO SOM");
+            if (config.appsExcluidos.empty()) {
+                render.texto(L"Nenhum programa bloqueado.", D2D1::RectF(corpo.left, y, corpo.right, y + 24),
+                             tema::kApagado, Fonte::Pequena);
+                y += 30;
+            } else {
+                float cx = corpo.left;
+                const float alturaChip = 28.0f;
+                for (const auto& app : config.appsExcluidos) {
+                    const std::wstring wapp = nomeAmigavelApp(app);
+                    const float wChip = render.larguraDoTexto(wapp, Fonte::Pequena) + 38.0f;
+                    if (cx + wChip > corpo.right && cx > corpo.left) {
+                        cx = corpo.left;
+                        y += alturaChip + 8;
+                    }
+                    const auto chip = D2D1::RectF(cx, y, cx + wChip, y + alturaChip);
+                    render.retangulo(chip, tema::kVerdeSuave, 9);
+                    render.contorno(chip, tema::kVerdeLinha, 9);
+                    render.texto(wapp, D2D1::RectF(chip.left + 10, chip.top, chip.right - 22, chip.bottom),
+                                 tema::kVerde, Fonte::Pequena);
+                    const auto rem = D2D1::RectF(chip.right - 22, chip.top + 4, chip.right - 4, chip.bottom - 4);
+                    icone::fechar(render, rem, apontando(rem) ? tema::kVermelho : tema::kApagado, 8.0f);
+                    btRemoverAppExcluido.push_back(rem);
+                    cx += wChip + 8;
+                }
+                y += alturaChip + 14;
+            }
+        }
+
+        // Programas abertos agora
+        {
+            render.texto(m1 ? L"PROGRAMAS ABERTOS (CLIQUE PARA ESCOLHER 1)"
+                            : L"PROGRAMAS ABERTOS (CLIQUE PARA BLOQUEAR/LIBERAR)",
+                         D2D1::RectF(corpo.left, y, corpo.right - 84, y + 16), tema::kApagado,
+                         Fonte::Pequena);
+            btAtualizarApps = D2D1::RectF(corpo.right - 76, y - 3, corpo.right, y + 19);
+            render.retangulo(btAtualizarApps,
+                             apontando(btAtualizarApps) ? tema::kPainel3 : tema::kPainel2, 6);
+            render.contorno(btAtualizarApps, tema::kLinha, 6);
+            render.texto(L"Atualizar", btAtualizarApps, tema::kVerde, Fonte::Pequena,
+                         DWRITE_TEXT_ALIGNMENT_CENTER);
+            y += 24;
+
+            btAppsRodando.clear();
+            if (appsRodando.empty()) {
+                render.texto(L"Nenhum programa com áudio detectado no momento.",
+                             D2D1::RectF(corpo.left, y, corpo.right, y + 24), tema::kApagado,
+                             Fonte::Pequena);
+                y += 28;
+            } else {
+                float cx = corpo.left;
+                const float alturaChip = 28.0f;
+                for (const auto& app : appsRodando) {
+                    const std::wstring wapp = nomeAmigavelApp(app);
+                    const float wChip = render.larguraDoTexto(wapp, Fonte::Pequena) + 22.0f;
+                    if (cx + wChip > corpo.right && cx > corpo.left) {
+                        cx = corpo.left;
+                        y += alturaChip + 6;
+                    }
+                    const auto chip = D2D1::RectF(cx, y, cx + wChip, y + alturaChip);
+                    const bool marcado = m1
+                        ? (config.appAudioUnico == app)
+                        : (std::find(config.appsExcluidos.begin(), config.appsExcluidos.end(), app) !=
+                           config.appsExcluidos.end());
+                    const bool sob = apontando(chip);
+                    render.retangulo(chip, marcado ? (m1 ? tema::kAzulSuave : tema::kVerdeSuave)
+                                                   : (sob ? tema::kPainel3 : tema::kPainel2),
+                                     8);
+                    render.contorno(chip, marcado ? (m1 ? tema::kAzulLinha : tema::kVerdeLinha)
+                                                  : (sob ? tema::kLinhaForte : tema::kLinha),
+                                    8);
+                    render.texto(wapp, chip, marcado ? (m1 ? tema::kAzul : tema::kVerde) : tema::kTexto,
+                                 Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    btAppsRodando.push_back(chip);
+                    cx += wChip + 6;
+                }
+                y += alturaChip + 14;
+            }
+        }
+
+        rotulo(m1 ? L"OU DIGITE O NOME DO PROGRAMA" : L"ADICIONAR PROGRAMA MANUALMENTE");
+        campoNovoApp.area = D2D1::RectF(corpo.left, y, corpo.right - 108, y + 38);
+        desenharCampoSimples(campoNovoApp);
+        btAdicionarApp = D2D1::RectF(corpo.right - 98, y, corpo.right, y + 38);
+        desenharBotao(btAdicionarApp, m1 ? L"Usar" : L"Adicionar", true);
+        y += 48;
+
+        btRestaurarApps = D2D1::RectF(corpo.left, y, corpo.right, y + 36);
+        desenharBotao(btRestaurarApps, L"Voltar ao padrão (tudo, menos Discord)", false);
+        y += 46;
+
+        if (!avisoConfig.empty()) {
+            render.texto(avisoConfig, D2D1::RectF(corpo.left, y, corpo.right, y + 20),
+                         tema::kVerde, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+            y += 24;
+        }
+    } else if (abaConfig == 2) {
+        // ---- Aba Servidores: adicionar manualmente + lista com estrela de padrão
+        rotulo(L"ADICIONAR SERVIDOR");
+        campoNovoServidor.area = D2D1::RectF(corpo.left, y, corpo.right, y + 38);
+        desenharCampoSimples(campoNovoServidor);
+        y += 46;
+
+        const float meioS = (corpo.left + corpo.right) * 0.5f;
+        campoNovaSala.area = D2D1::RectF(corpo.left, y, meioS - 5, y + 38);
+        campoNovoApelido.area = D2D1::RectF(meioS + 5, y, corpo.right, y + 38);
+        desenharCampoSimples(campoNovaSala);
+        desenharCampoSimples(campoNovoApelido);
+        y += 46;
+
+        btAdicionarServidor = D2D1::RectF(corpo.left, y, corpo.right, y + 36);
+        desenharBotao(btAdicionarServidor, L"Adicionar servidor", true);
+        y += 48;
+
+        if (!avisoConfig.empty()) {
+            render.texto(avisoConfig, D2D1::RectF(corpo.left, y, corpo.right, y + 20),
+                         tema::kVerde, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+            y += 24;
+        }
+
+        render.linha(corpo.left, y, corpo.right, y, tema::kLinha);
+        y += 14;
+        rotulo(L"SERVIDORES SALVOS");
+
         btServidoresConfig.clear();
+        btFavoritarServidor.clear();
         btRemoverServidor.clear();
 
-        if (config.servidores.empty()) {
+        if (config.servidoresSalvos.empty()) {
             render.texto(L"Nenhum servidor salvo ainda.",
-                         D2D1::RectF(corpo.left, y + 20, corpo.right, y + 44), tema::kApagado,
+                         D2D1::RectF(corpo.left, y + 10, corpo.right, y + 34), tema::kApagado,
                          Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+            y += 40;
         } else {
-            for (const auto& endereco : config.servidores) {
-                const auto area = D2D1::RectF(corpo.left, y, corpo.right, y + 46);
-                const bool atual = endereco == config.servidor;
+            for (const auto& srv : config.servidoresSalvos) {
+                const auto area = D2D1::RectF(corpo.left, y, corpo.right, y + 50);
+                const bool atual = srv.endereco == config.servidor && srv.sala == config.sala;
                 const bool sob = !atual && apontando(area);
                 render.retangulo(area, atual ? tema::kVerdeSuave
                                              : (sob ? tema::kPainel3 : tema::kPainel2),
                                  11);
                 render.contorno(area, atual ? tema::kVerdeLinha : tema::kLinha, 11);
 
-                render.texto(paraW(endereco),
-                             D2D1::RectF(area.left + 14, area.top, area.right - 88, area.bottom),
+                // Estrela (servidor padrão)
+                const auto star = D2D1::RectF(area.left + 8, area.top + 11, area.left + 34, area.bottom - 11);
+                const bool sobStar = apontando(star);
+                icone::estrela(render, star,
+                               srv.padrao ? tema::kAmarelo : (sobStar ? tema::kTexto : tema::kApagado),
+                               srv.padrao, 13.0f);
+                registrarDica(star, srv.padrao ? L"Remover como padrão" : L"Definir como padrão");
+                btFavoritarServidor.push_back(star);
+
+                render.texto(paraW(srv.endereco),
+                             D2D1::RectF(area.left + 40, area.top + 6, area.right - 92, area.top + 24),
                              atual ? tema::kVerde : tema::kTexto, Fonte::Pequena);
+                std::wstring sub = L"sala: " + paraW(srv.sala);
+                if (!srv.apelido.empty()) sub += L"  ·  " + paraW(srv.apelido);
+                render.texto(sub,
+                             D2D1::RectF(area.left + 40, area.top + 25, area.right - 92, area.bottom - 5),
+                             tema::kApagado, Fonte::Pequena);
+
                 render.texto(atual ? L"em uso" : L"usar",
                              D2D1::RectF(area.left, area.top, area.right - 44, area.bottom),
                              atual ? tema::kVerde : tema::kApagado, Fonte::Pequena,
                              DWRITE_TEXT_ALIGNMENT_TRAILING);
 
                 const auto remover =
-                    D2D1::RectF(area.right - 36, area.top + 12, area.right - 14, area.top + 34);
+                    D2D1::RectF(area.right - 36, area.top + 14, area.right - 14, area.top + 36);
                 icone::fechar(render, remover,
                               apontando(remover) ? tema::kVermelho : tema::kApagado, 9.0f);
 
                 btServidoresConfig.push_back(area);
                 btRemoverServidor.push_back(remover);
-                y += 54;
+                y += 58;
             }
         }
-    }
+    } else if (abaConfig == 3) {
+        // ---- Aba Hospedar: servidor local embutido + link público na internet
+        const auto est = hospedeiro.estado();
 
-    if (abaConfig == 2) {
+        render.texto(L"Crie seu próprio servidor no seu PC",
+                     D2D1::RectF(corpo.left, y, corpo.right, y + 24), tema::kTexto, Fonte::Subtitulo);
+        y += 26;
+        render.texto(L"Convide amigos direto daqui, sem precisar de servidor externo.",
+                     D2D1::RectF(corpo.left, y, corpo.right, y + 20), tema::kApagado, Fonte::Pequena);
+        y += 30;
+
+        rotulo(L"PORTA DO SERVIDOR");
+        campoPortaHospedar.area = D2D1::RectF(corpo.left, y, corpo.left + 140, y + 38);
+        desenharCampoSimples(campoPortaHospedar);
+
+        // Toggle "Abrir link público na internet"
+        btHospedarTunel = D2D1::RectF(corpo.left + 152, y, corpo.right, y + 38);
+        render.retangulo(btHospedarTunel, apontando(btHospedarTunel) ? tema::kPainel3 : tema::kPainel2, 10);
+        render.contorno(btHospedarTunel, tema::kLinha, 10);
+        {
+            const float tl = btHospedarTunel.left + 12;
+            const float tt = btHospedarTunel.top + 8;
+            render.retangulo(D2D1::RectF(tl, tt, tl + 38, tt + 22),
+                             hospedarTunel ? tema::kVerde : tema::kLinhaForte, 11);
+            const float bola = hospedarTunel ? tl + 19 : tl + 3;
+            render.retangulo(D2D1::RectF(bola, tt + 3, bola + 16, tt + 19), tema::kTexto, 8);
+        }
+        render.texto(L"Abrir link público na internet",
+                     D2D1::RectF(btHospedarTunel.left + 60, btHospedarTunel.top, btHospedarTunel.right - 8,
+                                 btHospedarTunel.bottom),
+                     tema::kTexto, Fonte::Pequena);
+        y += 48;
+
+        btHospedarBaixarTunel = {};
+        if (hospedarTunel && !est.temCloudflared) {
+            btHospedarBaixarTunel = D2D1::RectF(corpo.left, y, corpo.right, y + 36);
+            desenharBotao(btHospedarBaixarTunel,
+                          est.baixandoTunel ? L"Baixando túnel público..." : L"Baixar túnel público (1 clique)",
+                          false, !est.baixandoTunel);
+            y += 44;
+        }
+
+        btHospedarIniciar = D2D1::RectF(corpo.left, y, corpo.right, y + 42);
+        {
+            const bool sob = apontando(btHospedarIniciar);
+            if (est.servidorRodando) {
+                render.retangulo(btHospedarIniciar, sob ? tema::cor(0xFF4D5A, 0.25f) : tema::kVermelhoSuave, 11);
+                render.contorno(btHospedarIniciar, tema::kVermelhoLinha, 11);
+                render.texto(L"PARAR SERVIDOR", btHospedarIniciar, tema::kVermelho, Fonte::Botao,
+                             DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else {
+                render.retangulo(btHospedarIniciar, sob ? tema::kVerde : tema::kVerdeForte, 11);
+                render.texto(L"CRIAR MEU SERVIDOR", btHospedarIniciar, tema::kFundo, Fonte::Botao,
+                             DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+        y += 52;
+
+        if (!est.erro.empty()) {
+            render.texto(paraW(est.erro), D2D1::RectF(corpo.left, y, corpo.right, y + 22),
+                         tema::kVermelho, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+            y += 26;
+        } else if (!avisoConfig.empty()) {
+            render.texto(avisoConfig, D2D1::RectF(corpo.left, y, corpo.right, y + 22),
+                         tema::kVerde, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
+            y += 26;
+        }
+
+        btCopiarLinkPub = btUsarLinkPub = {};
+        btCopiarIpLocal = btUsarIpLocal = {};
+        btCopiarIpVpn = btUsarIpVpn = {};
+
+        if (est.servidorRodando) {
+            render.linha(corpo.left, y, corpo.right, y, tema::kLinha);
+            y += 14;
+
+            auto linhaEndereco = [&](const wchar_t* tituloEnd, const std::string& valor,
+                                     D2D1_RECT_F& outCopiar, D2D1_RECT_F& outUsar) {
+                rotulo(tituloEnd);
+                const auto box = D2D1::RectF(corpo.left, y, corpo.right, y + 40);
+                render.retangulo(box, tema::kPainel2, 10);
+                render.contorno(box, tema::kLinha, 10);
+                render.texto(paraW(valor),
+                             D2D1::RectF(box.left + 12, box.top, box.right - 144, box.bottom),
+                             tema::kTexto, Fonte::Pequena);
+                outCopiar = D2D1::RectF(box.right - 138, box.top + 6, box.right - 74, box.bottom - 6);
+                outUsar = D2D1::RectF(box.right - 68, box.top + 6, box.right - 6, box.bottom - 6);
+                desenharBotao(outCopiar, L"Copiar", false);
+                desenharBotao(outUsar, L"Usar", true);
+                y += 48;
+            };
+
+            if (!est.linkPublico.empty()) {
+                linhaEndereco(L"LINK PÚBLICO (QUALQUER PESSOA NA INTERNET)", est.linkPublico,
+                              btCopiarLinkPub, btUsarLinkPub);
+            } else if (est.tunelRodando) {
+                render.texto(L"Gerando link público...", D2D1::RectF(corpo.left, y, corpo.right, y + 22),
+                             tema::kAmarelo, Fonte::Pequena);
+                y += 28;
+            }
+            if (!est.ipVpn.empty()) {
+                linhaEndereco(L"REDE VPN (RADMIN / HAMACHI)", est.ipVpn, btCopiarIpVpn, btUsarIpVpn);
+            }
+            if (!est.ipLocal.empty()) {
+                linhaEndereco(L"REDE LOCAL (MESMO WI-FI)", est.ipLocal, btCopiarIpLocal, btUsarIpLocal);
+            }
+        }
+    } else if (abaConfig == 4) {
         render.texto(L"Logs leves, limpeza automática", D2D1::RectF(corpo.left, y, corpo.right, y + 32),
                      tema::kTexto, Fonte::Subtitulo);
         y += 44;
@@ -4361,8 +5770,81 @@ void Aplicacao::Interno::desenharConfig() {
         render.texto(avisoConfig, D2D1::RectF(corpo.left, y, corpo.right, y + 28), tema::kVerde);
         y += 36;
     }
-    alturaConteudoConfig = y - corpo.top;
+
+    alturaConteudoConfig = (y + rolagemConfig) - corpo.top;
     render.soltarRecorte();
+
+    if (alturaConteudoConfig > visivelConfig) {
+        const float fracao = visivelConfig / alturaConteudoConfig;
+        const float alturaPolegar = (std::max)(24.0f, visivelConfig * fracao);
+        const float andado = (limiteConfig > 0) ? (rolagemConfig / limiteConfig) : 0.0f;
+        const float y0 = corpo.top + (visivelConfig - alturaPolegar) * andado;
+        render.retangulo(D2D1::RectF(corpo.right + 6, y0, corpo.right + 9, y0 + alturaPolegar),
+                         tema::kLinhaForte, 2);
+    }
+}
+
+void Aplicacao::Interno::copiarTexto(const std::wstring& texto, const std::wstring& msgToast) {
+    if (!::OpenClipboard(janela)) return;
+    ::EmptyClipboard();
+    const size_t bytes = (texto.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem) {
+        if (void* dst = ::GlobalLock(mem)) {
+            std::memcpy(dst, texto.c_str(), bytes);
+            ::GlobalUnlock(mem);
+            ::SetClipboardData(CF_UNICODETEXT, mem);
+        } else {
+            ::GlobalFree(mem);
+        }
+    }
+    ::CloseClipboard();
+    if (!msgToast.empty()) mostrarToast(msgToast);
+}
+
+void Aplicacao::Interno::copiarLinkConvite() {
+    const std::wstring srv = campoServidor.valor.empty() ? paraW(config.servidor) : campoServidor.valor;
+    const std::wstring sala = campoSala.valor.empty() ? paraW(config.sala) : campoSala.valor;
+    const std::wstring url =
+        L"https://labs.greencodes.com.br/call?servidor=" + srv + L"&sala=" + sala;
+    copiarTexto(url, L"Link copiado!");
+}
+
+void Aplicacao::Interno::desenharToast() {
+    if (toastTexto.empty()) return;
+    if (std::chrono::steady_clock::now() >= toastExpira) {
+        toastTexto.clear();
+        return;
+    }
+    const float larg = render.largura();
+    const float alt = render.altura();
+    const float w = render.larguraDoTexto(toastTexto, Fonte::Botao) + 32.0f;
+    const float h = 36.0f;
+    const float tx = (larg - w) * 0.5f;
+    const float ty = alt - h - 24.0f;
+    const auto caixa = D2D1::RectF(tx, ty, tx + w, ty + h);
+    render.retangulo(caixa, tema::kFundoModal, 10);
+    render.contorno(caixa, tema::kVerdeLinha, 10);
+    render.texto(toastTexto, caixa, tema::kVerde, Fonte::Botao, DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
+void Aplicacao::Interno::desenharDica() {
+    if (dicaAtual.empty()) return;
+    const float larg = render.largura();
+    const float alt = render.altura();
+    const float w = render.larguraDoTexto(dicaAtual, Fonte::Pequena) + 20.0f;
+    const float h = 28.0f;
+
+    float tx = (areaDica.left + areaDica.right - w) * 0.5f;
+    float ty = areaDica.bottom + 8.0f;
+    if (ty + h > alt - 8.0f) ty = areaDica.top - h - 8.0f;
+    if (tx < 8.0f) tx = 8.0f;
+    if (tx + w > larg - 8.0f) tx = larg - w - 8.0f;
+
+    const auto caixa = D2D1::RectF(tx, ty, tx + w, ty + h);
+    render.retangulo(caixa, tema::kFundoModal, 8);
+    render.contorno(caixa, tema::kLinhaForte, 8);
+    render.texto(dicaAtual, caixa, tema::kTexto, Fonte::Pequena, DWRITE_TEXT_ALIGNMENT_CENTER);
 }
 
 void Aplicacao::Interno::desenhar() {
@@ -4370,25 +5852,22 @@ void Aplicacao::Interno::desenhar() {
     render.limpar(tema::kFundo);
     if (!telaCheia) render.fundoAmbiente();
 
-    // Zerado a cada quadro e remarcado por quem estiver sob o ponteiro. É o que
-    // decide o cursor: quem não desenha nada clicável no lugar do mouse deixa
-    // a seta como está.
     sobreClicavel = false;
+    dicaAtual.clear();
 
     if (telaAtual == Tela::Entrada) desenharEntrada();
     else desenharAoVivo();
 
-    // A barra some em tela cheia: ela é a única coisa que ainda desenharia por
-    // cima da imagem depois que o painel sai.
     if (!telaCheia) {
         desenharBarraTitulo();
         if (telaAtual == Tela::AoVivo) desenharBarraDeAcoes();
     }
 
-    // O modal por último, por cima de tudo - inclusive da barra de título, que
-    // é o comportamento de qualquer janela modal.
     if (modal == Modal::Fonte) desenharModal();
     else if (modal == Modal::Config) desenharConfig();
+
+    desenharToast();
+    desenharDica();
     render.terminarQuadro();
 }
 

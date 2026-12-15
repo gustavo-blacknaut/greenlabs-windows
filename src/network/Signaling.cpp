@@ -67,7 +67,7 @@ std::vector<Participante> Signaling::participantes() const {
 }
 
 bool Signaling::entrar(const std::string& servidor, const std::string& sala,
-                       const std::string& nome) {
+                       const std::string& nome, const std::string& senha) {
     d_->sala = sala.empty() ? "call1" : sala;
     d_->nome = nome.empty() ? "Usuario" : nome;
 
@@ -79,10 +79,19 @@ bool Signaling::entrar(const std::string& servidor, const std::string& sala,
 
     if (!d_->socket.conectar(servidor)) return false;
 
+    auto aparar = [](const std::string& s) {
+        const size_t inicio = s.find_first_not_of(" \t\r\n");
+        if (inicio == std::string::npos) return std::string{};
+        const size_t fim = s.find_last_not_of(" \t\r\n");
+        return s.substr(inicio, fim - inicio + 1);
+    };
+    const std::string senhaLimpa = aparar(senha);
+
     Json entrada = Json::objeto();
     entrada["type"] = Json{"join"};
     entrada["roomId"] = Json{d_->sala};
     entrada["name"] = Json{d_->nome};
+    if (!senhaLimpa.empty()) entrada["password"] = Json{senhaLimpa};
     if (!d_->socket.enviar(entrada.paraTexto())) return false;
 
     d_->pingando.store(true);
@@ -132,6 +141,15 @@ void Signaling::Interno::tratar(const std::string& bruto) {
     if (!msg.ehObjeto()) return;
 
     const std::string tipo = msg.texto("type");
+
+    if (tipo == "error") {
+        std::string motivo = msg.texto("message");
+        if (motivo.empty()) motivo = msg.texto("error", "recusado pelo servidor");
+        erro("sinalizacao: erro do servidor: {}", motivo);
+        pingando.store(false);
+        if (ouvintes.aoCair) ouvintes.aoCair(motivo);
+        return;
+    }
 
     if (tipo == "pong") {
         const int64_t ida = monotonicoMs() - enviadoEm.load();
