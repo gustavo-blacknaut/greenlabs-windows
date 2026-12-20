@@ -12,6 +12,8 @@ param(
     [string]$Config = 'Release',
     [ValidatePattern('^[A-Za-z0-9_-]+$')]
     [string]$NomeExecutavel = 'GreenLabs',
+    [ValidatePattern('^[A-Za-z0-9_-]+$')]
+    [string]$PastaBuild = $Config,
     [switch]$Limpar
 )
 
@@ -59,7 +61,7 @@ $cl    = "$($msvc.FullName)\bin\Hostx64\x64\cl.exe"
 
 $env:PATH = "$($msvc.FullName)\bin\Hostx64\x64;$sdk\bin\$($sdkV.Name)\x64;$env:PATH"
 
-$saida = Join-Path $PSScriptRoot "build\$Config"
+$saida = Join-Path $PSScriptRoot "build\$PastaBuild"
 if ($Limpar -and (Test-Path $saida)) { Remove-Item $saida -Recurse -Force }
 
 & $cmake -S $PSScriptRoot -B $saida -G Ninja `
