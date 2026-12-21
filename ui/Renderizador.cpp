@@ -78,6 +78,7 @@ struct Renderizador::Interno {
     void carregarLogo();
 
     HWND janela = nullptr;
+    float escala = 1.0f;
     uint32_t largura = 0;
     uint32_t altura = 0;
 
@@ -122,12 +123,14 @@ void Renderizador::liberar() {
     d_->dispositivoPerdido = false;
 }
 
-float Renderizador::largura() const { return static_cast<float>(d_->largura); }
-float Renderizador::altura() const { return static_cast<float>(d_->altura); }
+float Renderizador::escala() const { return d_->escala; }
+float Renderizador::largura() const { return d_->largura / escala(); }
+float Renderizador::altura() const { return d_->altura / escala(); }
 
 bool Renderizador::iniciar(HWND janela, ID3D11Device* dispositivo) {
     liberar();
     d_->janela = janela;
+    d_->escala = 1.0f;
     d_->dispositivo = dispositivo;
     dispositivo->GetImmediateContext(&d_->contexto);
 
@@ -353,7 +356,16 @@ void Renderizador::logo(const D2D1_RECT_F& area, float opacidade) {
                                opacidade, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
 }
 
-void Renderizador::comecarQuadro() { d_->contexto2d->BeginDraw(); }
+void Renderizador::comecarQuadro() {
+    const float dpi = static_cast<float>(::GetDpiForWindow(d_->janela));
+    const float escala = std::min({dpi > 0 ? dpi / 96.0f : 1.0f,
+                                   d_->largura / 980.0f, d_->altura / 620.0f});
+    if (escala > 0 && d_->escala != escala) {
+        d_->escala = escala;
+        d_->contexto2d->SetDpi(96.0f * escala, 96.0f * escala);
+    }
+    d_->contexto2d->BeginDraw();
+}
 
 void Renderizador::terminarQuadro() {
     d_->contexto2d->EndDraw();

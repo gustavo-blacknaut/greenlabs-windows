@@ -53,6 +53,7 @@ public:
     void comecarQuadro();
     void terminarQuadro();
 
+    float escala() const;
     float largura() const;
     float altura() const;
 

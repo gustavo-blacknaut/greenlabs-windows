@@ -360,6 +360,7 @@ struct Aplicacao::Interno {
     Signaling sinal;
 
     Tela telaAtual = Tela::Entrada;
+    bool atualizarEntrada = true;
 
     Campo campoNome{L"", L"como os outros vão te ver"};
     Campo campoServidor{L"", L"exemplo.com:25640"};
@@ -914,6 +915,12 @@ constexpr UINT kMensagemDaBandeja = WM_APP + 1;
 LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
     auto* d = reinterpret_cast<Aplicacao::Interno*>(::GetWindowLongPtrW(janela, GWLP_USERDATA));
 
+    if (d && ((msg >= WM_KEYFIRST && msg <= WM_KEYLAST) ||
+              (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
+              msg == WM_SIZE || msg == WM_DPICHANGED || msg == WM_SHOWWINDOW ||
+              msg == WM_SETFOCUS || msg == WM_KILLFOCUS)) {
+        d->atualizarEntrada = true;
+    }
     switch (msg) {
         case WM_DESTROY:
             if (d) d->bandeja.remover();
@@ -998,6 +1005,14 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
             return HTCLIENT;
         }
 
+        case WM_DPICHANGED: {
+            const auto* area = reinterpret_cast<const RECT*>(l);
+            ::SetWindowPos(janela, nullptr, area->left, area->top,
+                           area->right - area->left, area->bottom - area->top,
+                           SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+
         case WM_SIZE:
             if (d && w != SIZE_MINIMIZED) {
                 d->render.redimensionar(LOWORD(l), HIWORD(l));
@@ -1006,8 +1021,8 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
 
         case WM_LBUTTONDOWN:
             if (d) {
-                const float x = static_cast<float>(GET_X_LPARAM(l));
-                const float y = static_cast<float>(GET_Y_LPARAM(l));
+                const float x = static_cast<float>(GET_X_LPARAM(l)) / d->render.escala();
+                const float y = static_cast<float>(GET_Y_LPARAM(l)) / d->render.escala();
                 // A faixa de cima arrasta a janela, como na barra de título do
                 // Electron - menos onde há botão.
                 if (y < tema::kAlturaTitulo && !dentro(d->btEngrenagem, x, y) &&
@@ -1026,8 +1041,8 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
         // de áudio/ocultar/zoom do quadro.
         case WM_LBUTTONDBLCLK:
             if (d) {
-                const float x = static_cast<float>(GET_X_LPARAM(l));
-                const float y = static_cast<float>(GET_Y_LPARAM(l));
+                const float x = static_cast<float>(GET_X_LPARAM(l)) / d->render.escala();
+                const float y = static_cast<float>(GET_Y_LPARAM(l)) / d->render.escala();
                 if (!d->telaCheia && y < tema::kAlturaTitulo &&
                     x < d->render.largura() - 3 * tema::kLarguraBotaoTitulo) {
                     const bool maximizada = ::IsZoomed(janela);
@@ -1074,8 +1089,8 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
         // ouvindo.
         case WM_MOUSEMOVE:
             if (d) {
-                d->mouseX = static_cast<float>(GET_X_LPARAM(l));
-                d->mouseY = static_cast<float>(GET_Y_LPARAM(l));
+                d->mouseX = static_cast<float>(GET_X_LPARAM(l)) / d->render.escala();
+                d->mouseY = static_cast<float>(GET_Y_LPARAM(l)) / d->render.escala();
                 if (d->arrastandoVolume && (w & MK_LBUTTON)) d->ajustarVolumePor(d->mouseX);
                 if (d->arrastandoVolumeStream && (w & MK_LBUTTON)) d->ajustarVolumeStreamPor(d->mouseX);
                 if (d->arrastandoPan && (w & MK_LBUTTON)) {
@@ -1110,8 +1125,8 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
                 // A coordenada da roda vem em tela, não em cliente.
                 POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 ::ScreenToClient(janela, &p);
-                const auto x = static_cast<float>(p.x);
-                const auto y = static_cast<float>(p.y);
+                const auto x = static_cast<float>(p.x) / d->render.escala();
+                const auto y = static_cast<float>(p.y) / d->render.escala();
                 const float passos = static_cast<float>(GET_WHEEL_DELTA_WPARAM(w)) / WHEEL_DELTA;
 
                 // Com o modal aberto a roda é dele: rolar o painel atrás de uma
@@ -1211,8 +1226,8 @@ LRESULT CALLBACK procedimento(HWND janela, UINT msg, WPARAM w, LPARAM l) {
 
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(l);
-            mmi->ptMinTrackSize.x = 980;
-            mmi->ptMinTrackSize.y = 620;
+            mmi->ptMinTrackSize.x = 760;
+            mmi->ptMinTrackSize.y = 480;
             // Janela WS_POPUP sem WS_CAPTION maximizaria sobre o monitor inteiro
             // (rcMonitor), escondendo a barra de tarefas como F11. Ajustar para
             // rcWork preserva a barra de tarefas em qualquer monitor e posição.
@@ -1262,6 +1277,11 @@ bool Aplicacao::iniciar(const std::wstring& titulo, int largura, int altura,
     classe.hbrBackground = nullptr;
     ::RegisterClassExW(&classe);
 
+    RECT trabalho{};
+    if (::SystemParametersInfoW(SPI_GETWORKAREA, 0, &trabalho, 0)) {
+        largura = std::min(largura, static_cast<int>(trabalho.right - trabalho.left));
+        altura = std::min(altura, static_cast<int>(trabalho.bottom - trabalho.top));
+    }
     d_->janela = ::CreateWindowExW(0, kClasse, titulo.c_str(),
                                    WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
                                    CW_USEDEFAULT, CW_USEDEFAULT, largura, altura, nullptr, nullptr,
@@ -1532,10 +1552,12 @@ int Aplicacao::rodar() {
         // encoder ainda estão montados para o tamanho de antes.
         if (d_->precisaRemontar) d_->remontarVideo();
 
-        d_->bombearCaptura();
+        const bool visivel = !::IsIconic(d_->janela) && ::IsWindowVisible(d_->janela);
+        const bool entrada = d_->telaAtual == Tela::Entrada && !d_->transmitindo && !d_->modalAberto();
+        if (d_->transmitindo || (visivel && !entrada)) d_->bombearCaptura();
 
         // As miniaturas do modal so andam enquanto ele esta aberto.
-        if (d_->modalAberto()) d_->bombearPreviasDoModal();
+        if (visivel && d_->modalAberto()) d_->bombearPreviasDoModal();
 
         // A GPU pode ser reiniciada pelo Windows a qualquer momento - driver
         // que trava, atualização, jogo pesado abrindo. Quando isso acontece,
@@ -1545,17 +1567,21 @@ int Aplicacao::rodar() {
         // que o navegador faz.
         if (d_->render.dispositivoPerdido()) d_->refazerDispositivo();
 
-        // Redesenho limitado a 60 por segundo.
-        //
-        // Antes o laço desenhava tudo de novo a cada volta, e como o Present
-        // espera o vsync, num monitor de 144 Hz isso eram 144 repinturas
-        // completas da interface por segundo. Fora de gastar GPU à toa, cada
-        // volta é uma volta que o decodificador de vídeo e a thread de áudio
-        // não têm - é boa parte do que se via como tela e som travando.
-        //
-        // 60 Hz é o teto do que o olho aproveita numa interface, e o vídeo
-        // recebido vem a 30. O resto era desperdício.
         const auto agora = std::chrono::steady_clock::now();
+        if (entrada) {
+            // Os eventos de janela acordam o laço. O prazo cobre o cursor e avisos assíncronos.
+            const auto intervalo = std::chrono::milliseconds(d_->atualizarEntrada ? 16 : 250);
+            if (visivel && agora - d_->ultimoDesenho >= intervalo) {
+                d_->ultimoDesenho = agora;
+                d_->atualizarEntrada = false;
+                d_->desenhar();
+            }
+            const DWORD espera = visivel && d_->atualizarEntrada ? 16 : 250;
+            ::MsgWaitForMultipleObjectsEx(0, nullptr, espera, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            continue;
+        }
+        d_->atualizarEntrada = true;
+
         // Cadência inteligente da UI: 60Hz quando recebendo vídeo remoto ou
         // interagindo (arrastando slider/pan); 30Hz quando transmitindo em 60fps
         // sem vídeo remoto para deixar máxima folga de GPU/CPU ao encoder.
@@ -1571,8 +1597,7 @@ int Aplicacao::rodar() {
                               : 60;
         const auto intervaloUi = std::chrono::microseconds(1'000'000 / fpsUi);
 
-        if (!::IsIconic(d_->janela) && ::IsWindowVisible(d_->janela) &&
-            agora - d_->ultimoDesenho >= intervaloUi) {
+        if (visivel && agora - d_->ultimoDesenho >= intervaloUi) {
             d_->ultimoDesenho = agora;
             d_->desenhar();
         } else {
