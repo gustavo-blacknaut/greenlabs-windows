@@ -133,6 +133,33 @@ std::wstring utf8ParaW(const std::string& s) {
     return w;
 }
 
+std::vector<wchar_t> ambienteServidor(const std::string& senha) {
+    const std::wstring chave = L"GREENLABS_SERVER_PASSWORD=";
+    const auto valor = utf8ParaW(senha);
+    if (!senha.empty() && (valor.empty() || senha.find('\0') != std::string::npos)) return {};
+
+    auto* original = ::GetEnvironmentStringsW();
+    if (!original) return {};
+    std::unique_ptr<wchar_t, decltype(&::FreeEnvironmentStringsW)> liberar(original, ::FreeEnvironmentStringsW);
+    std::vector<wchar_t> bloco;
+    const auto entrada = chave + valor;
+    bool inserir = !valor.empty();
+    for (auto* item = original; *item; item += wcslen(item) + 1) {
+        const int ordem = _wcsnicmp(item, chave.c_str(), chave.size());
+        if (ordem == 0) continue;
+        if (inserir && ordem > 0) {
+            bloco.insert(bloco.end(), entrada.c_str(), entrada.c_str() + entrada.size() + 1);
+            inserir = false;
+        }
+        bloco.insert(bloco.end(), item, item + wcslen(item) + 1);
+    }
+    if (inserir) {
+        bloco.insert(bloco.end(), entrada.c_str(), entrada.c_str() + entrada.size() + 1);
+    }
+    bloco.push_back(0);
+    return bloco;
+}
+
 std::string extrairUrlTryCloudflare(const std::string& texto) {
     const std::string marcador = "https://";
     size_t pos = texto.find(marcador);
@@ -182,10 +209,6 @@ struct Hospedeiro::Interno {
 
     void fecharProcessos() {
         lendoTunel.store(false);
-        if (pipeLeituraTunel) {
-            ::CloseHandle(pipeLeituraTunel);
-            pipeLeituraTunel = nullptr;
-        }
         if (procTunel) {
             ::TerminateProcess(procTunel, 0);
             ::CloseHandle(procTunel);
@@ -201,6 +224,10 @@ struct Hospedeiro::Interno {
             job = nullptr;
         }
         if (threadTunel.joinable()) threadTunel.join();
+        if (pipeLeituraTunel) {
+            ::CloseHandle(pipeLeituraTunel);
+            pipeLeituraTunel = nullptr;
+        }
     }
 };
 
@@ -244,10 +271,11 @@ bool Hospedeiro::iniciar(int porta, bool modoSfu, bool abrirTunel, const std::st
     std::wstring cmd = L"\"" + binSrv + L"\" --port " + std::to_wstring(porta);
     if (modoSfu) cmd += L" --sfu";
 
-    if (!senha.empty()) {
-        ::SetEnvironmentVariableW(L"GREENLABS_SERVER_PASSWORD", utf8ParaW(senha).c_str());
-    } else {
-        ::SetEnvironmentVariableW(L"GREENLABS_SERVER_PASSWORD", nullptr);
+    auto ambiente = ambienteServidor(senha);
+    if (ambiente.empty()) {
+        std::lock_guard t(d_->trava);
+        d_->est.erro = "Nao foi possivel preparar o ambiente do servidor.";
+        return false;
     }
 
     STARTUPINFOW si{};
@@ -257,8 +285,8 @@ bool Hospedeiro::iniciar(int porta, bool modoSfu, bool abrirTunel, const std::st
     cmdBuf.push_back(L'\0');
 
     const BOOL okSrv = ::CreateProcessW(
-        nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-        nullptr, nullptr, &si, &pi);
+        nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        ambiente.data(), nullptr, &si, &pi);
     if (!okSrv) {
         std::lock_guard t(d_->trava);
         d_->est.erro = "Nao foi possivel iniciar o servidor local.";
@@ -325,19 +353,21 @@ bool Hospedeiro::iniciar(int porta, bool modoSfu, bool abrirTunel, const std::st
                         d_->est.tunelRodando = true;
                     }
                     d_->threadTunel = std::thread([this, hRead]() {
+                        bool linkEncontrado = false;
                         std::string acumulado;
                         char bloco[1024];
                         DWORD lidos = 0;
                         while (d_->lendoTunel.load() &&
                                ::ReadFile(hRead, bloco, sizeof(bloco) - 1, &lidos, nullptr) &&
                                lidos > 0) {
+                            if (linkEncontrado) continue;
                             acumulado.append(bloco, lidos);
                             const std::string url = extrairUrlTryCloudflare(acumulado);
                             if (!url.empty()) {
                                 std::lock_guard t(d_->trava);
                                 d_->est.linkPublico = url;
-                                info("hospedeiro: link publico pronto: {}", url);
-                                break;
+                                info("hospedeiro: link publico pronto");
+                                linkEncontrado = true;
                             }
                             if (acumulado.size() > 16384) {
                                 acumulado.erase(0, acumulado.size() - 4096);
