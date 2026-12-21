@@ -15,6 +15,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <thread>
 #include <map>
 #include <memory>
@@ -210,7 +211,7 @@ struct Aplicacao::Interno {
         uint32_t altura = 0;
 
         std::mutex travaFila;
-        std::vector<std::vector<uint8_t>> fila;
+        std::deque<std::vector<uint8_t>> fila;
 
         // Última vez que chegou pacote. Serve para tirar da lista quem parou de
         // transmitir: o servidor não avisa fim de faixa, o fluxo só seca.
@@ -314,6 +315,8 @@ struct Aplicacao::Interno {
     // aparecia em 679 ms com o servidor no mesmo pais.
     std::mutex travaFilaVideo;
     std::condition_variable temVideo;
+    bool videoPendente = false;
+    bool aceitarVideo = true;
     std::thread threadVideo;
     std::atomic<bool> decodificando{false};
 
@@ -323,7 +326,12 @@ struct Aplicacao::Interno {
     /// ainda ativa chama std::terminate, e o processo morre com
     /// STATUS_STACK_BUFFER_OVERRUN - um crash na saida, sem nada no log.
     void pararDecodificacao() {
-        decodificando.store(false);
+        {
+            std::lock_guard t(travaFilaVideo);
+            aceitarVideo = false;
+            decodificando.store(false);
+            videoPendente = false;
+        }
         temVideo.notify_all();
         if (threadVideo.joinable()) threadVideo.join();
     }
@@ -402,6 +410,7 @@ struct Aplicacao::Interno {
     std::vector<HWND> janelasLigadas;
     std::vector<std::unique_ptr<WindowCapture>> janelasCapturadas;
     std::vector<ID3D11Texture2D*> quadrosJanelas;
+    std::vector<ID3D11Texture2D*> entradasVideo;
 
     bool janelaLigada(HWND h) const {
         return std::find(janelasLigadas.begin(), janelasLigadas.end(), h) != janelasLigadas.end();
@@ -1453,9 +1462,7 @@ void Aplicacao::Interno::refazerDispositivo() {
         previaAltura = 0;
         cursorPronto = false;
 
-        decodificando.store(false);
-        temVideo.notify_all();
-        if (threadVideo.joinable()) threadVideo.join();
+        pararDecodificacao();
         decodificador.parar();
 
         {
@@ -1475,6 +1482,10 @@ void Aplicacao::Interno::refazerDispositivo() {
         }
     }
 
+    {
+        std::lock_guard trava(travaFilaVideo);
+        aceitarVideo = true;
+    }
     reabrirCameras();
 
     // A thread do decodificador renasce sozinha no próximo quadro que chegar:
@@ -1720,7 +1731,8 @@ void Aplicacao::Interno::bombearCaptura() {
         if (!transmitindo) return;
         ultimoEncode = agoraCaptura;
 
-        std::vector<ID3D11Texture2D*> entradas;
+        auto& entradas = entradasVideo;
+        entradas.clear();
         entradas.reserve(2 + telasExtras.size() + quadrosJanelas.size() + camerasAbertas.size());
         if (telaLigada(monitorEscolhido)) entradas.push_back(texPrincipal);
         for (auto& copia : copiasExtras) entradas.push_back(copia.Get());
@@ -2530,8 +2542,12 @@ std::shared_ptr<ConexaoPar> Aplicacao::Interno::abrirMidiaPara(const std::string
     conexao->aoReceberVideo([this, peerId](const std::byte* dados, size_t tamanho,
                                            const std::string& faixaId) {
         if (!decodificando.load()) {
-            decodificando.store(true);
-            threadVideo = std::thread([this] { lacoDecodificacao(); });
+            std::lock_guard trava(travaFilaVideo);
+            if (!aceitarVideo) return;
+            if (!decodificando.load()) {
+                decodificando.store(true);
+                threadVideo = std::thread([this] { lacoDecodificacao(); });
+            }
         }
 
         // Uma transmissão por faixa.
@@ -2541,7 +2557,8 @@ std::shared_ptr<ConexaoPar> Aplicacao::Interno::abrirMidiaPara(const std::string
         // decodificador só, e duas pessoas transmitindo viravam um fluxo
         // embaralhado. Com uma entrada por faixa, cada uma tem a sua fila, o
         // seu decodificador e a sua imagem.
-        Transmissao* t = nullptr;
+        std::vector<uint8_t> pacote(reinterpret_cast<const uint8_t*>(dados),
+                                    reinterpret_cast<const uint8_t*>(dados) + tamanho);
         {
             std::lock_guard trava(travaTransmissoes);
             auto& espaco = transmissoes[faixaId];
@@ -2550,7 +2567,7 @@ std::shared_ptr<ConexaoPar> Aplicacao::Interno::abrirMidiaPara(const std::string
                 espaco->id = faixaId;
                 info("nova transmissao na sala: faixa {}", faixaId.substr(0, 24));
             }
-            t = espaco.get();
+            auto* t = espaco.get();
 
             // Em modo retransmissor o peerId é sempre "sfu": as pessoas não
             // falam entre si, então o nome não chega por metadado. Ele sai do
@@ -2590,9 +2607,7 @@ std::shared_ptr<ConexaoPar> Aplicacao::Interno::abrirMidiaPara(const std::string
                 t->nome = peerId;
             }
             t->visto = std::chrono::steady_clock::now();
-        }
 
-        {
             std::lock_guard tf(t->travaFila);
             // H.264 não admite descarte no meio. Cada quadro P só faz sentido
             // a partir do anterior, então jogar fora o mais antigo corrompe
@@ -2610,8 +2625,11 @@ std::shared_ptr<ConexaoPar> Aplicacao::Interno::abrirMidiaPara(const std::string
             if (t->fila.size() > videoPicoFila.load(std::memory_order_relaxed)) {
                 videoPicoFila.store(t->fila.size(), std::memory_order_relaxed);
             }
-            t->fila.emplace_back(reinterpret_cast<const uint8_t*>(dados),
-                                 reinterpret_cast<const uint8_t*>(dados) + tamanho);
+            t->fila.push_back(std::move(pacote));
+        }
+        {
+            std::lock_guard trava(travaFilaVideo);
+            videoPendente = true;
         }
         temVideo.notify_one();
     });
@@ -2753,12 +2771,18 @@ void Aplicacao::Interno::lacoDecodificacao() {
     std::vector<uint8_t> quadro;
     std::vector<Transmissao*> lista;
 
+    bool restante = false;
     while (decodificando.load()) {
         {
             std::unique_lock t(travaFilaVideo);
-            temVideo.wait_for(t, std::chrono::milliseconds(20),
-                              [this] { return !decodificando.load(); });
+            if (!restante) {
+                // Mesmo sem quadros, verificar se alguma transmissão expirou.
+                temVideo.wait_for(t, std::chrono::milliseconds(250),
+                                  [this] { return videoPendente || !decodificando.load(); });
+            }
+            videoPendente = false;
         }
+        restante = false;
         if (!decodificando.load()) break;
 
         lista.clear();
@@ -2767,7 +2791,6 @@ void Aplicacao::Interno::lacoDecodificacao() {
             for (auto& [id, quem] : transmissoes) lista.push_back(quem.get());
         }
 
-        bool fezAlgo = false;
         for (Transmissao* quem : lista) {
             // O decodificador nasce na primeira vez que esta transmissão tem
             // quadro. Criar antes gastaria GPU por alguém que talvez nunca
@@ -2785,14 +2808,15 @@ void Aplicacao::Interno::lacoDecodificacao() {
 
             // No máximo alguns quadros por volta, para uma transmissão atrasada
             // não deixar as outras paradas.
-            for (int i = 0; i < 4; ++i) {
+            const size_t lote = std::max<size_t>(1, 4 / lista.size());
+            for (size_t i = 0; i < lote; ++i) {
                 {
                     std::lock_guard tf(quem->travaFila);
                     if (quem->fila.empty()) break;
                     quadro.swap(quem->fila.front());
-                    quem->fila.erase(quem->fila.begin());
+                    quem->fila.pop_front();
+                    if (i + 1 == lote && !quem->fila.empty()) restante = true;
                 }
-                fezAlgo = true;
 
                 const auto antes = std::chrono::steady_clock::now();
                 quem->decodificador.decodificar(
@@ -2813,7 +2837,6 @@ void Aplicacao::Interno::lacoDecodificacao() {
                 }
             }
         }
-        (void)fezAlgo;
 
         // Quem parou de mandar sai da lista. O servidor não avisa fim de faixa;
         // o fluxo simplesmente seca, e sem isto o cartão ficaria para sempre na
@@ -2994,9 +3017,7 @@ void Aplicacao::Interno::trocarPrincipal(int novo) {
         // aqui, ele seguia decodificando para uma GPU que não é mais
         // a nossa - e a tela de quem estava transmitindo
         // simplesmente não aparecia mais depois da troca.
-        decodificando.store(false);
-        temVideo.notify_all();
-        if (threadVideo.joinable()) threadVideo.join();
+        pararDecodificacao();
         decodificador.parar();
         {
             std::lock_guard t(travaTransmissoes);
@@ -3013,6 +3034,10 @@ void Aplicacao::Interno::trocarPrincipal(int novo) {
     if (!render.iniciar(janela, tela.dispositivo())) {
         aviso = L"A troca de monitor falhou. Reabra o aplicativo.";
         return;
+    }
+    {
+        std::lock_guard trava(travaFilaVideo);
+        aceitarVideo = true;
     }
     reabrirCameras();
     if (estavaTransmitindo) comecarTransmissao();
