@@ -106,7 +106,8 @@ public:
     // Quadros antes do primeiro quadro-chave são descartados: o decodificador
     // do outro lado não tem como começar sem um, e mandar fatia P sozinha só
     // gasta banda enquanto ele espera.
-    void enviarVideo(const uint8_t* anexoB, size_t tamanho, int64_t tempoUs, bool chave);
+    void enviarVideo(const uint8_t* anexoB, size_t tamanho, int64_t tempoUs, bool chave,
+                     bool variosDestinos = false);
 
     bool pronto() const;
     const std::string& idDoPar() const;

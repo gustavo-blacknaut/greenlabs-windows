@@ -28,6 +28,7 @@ struct Pacer::Interno {
     std::atomic<uint32_t> taxaBits{4'000'000};
     std::atomic<uint64_t> perdidos{0};
     std::atomic<size_t> ultimoLote{0};
+    std::atomic<bool> variosDestinos{false};
 };
 
 Pacer::Pacer(uint32_t taxaBits) : d_(std::make_unique<Interno>()) {
@@ -38,6 +39,10 @@ Pacer::~Pacer() = default;
 
 void Pacer::ajustarTaxa(uint32_t taxaBits) {
     if (taxaBits > 0) d_->taxaBits.store(taxaBits);
+}
+
+void Pacer::ajustarDestinos(bool varios) {
+    d_->variosDestinos.store(varios, std::memory_order_relaxed);
 }
 
 size_t Pacer::naFila() const { return d_->ultimoLote.load(std::memory_order_relaxed); }
@@ -89,17 +94,17 @@ void Pacer::outgoing(rtc::message_vector& mensagens, const rtc::message_callback
     const double porSegundo = static_cast<double>(d_->taxaBits.load()) / 8.0 * kFolga;
     const auto ideal = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::duration<double>(static_cast<double>(bytes) / porSegundo));
-    const auto espalhar = std::min(ideal, kMaximoEspalhado);
+    const bool varios = d_->variosDestinos.load(std::memory_order_relaxed);
+    const auto espalhar = std::min(ideal, varios ? 2 * kPasso : kMaximoEspalhado);
 
     if (espalhar < kPasso) {
         for (auto& m : midia) enviar(std::move(m));
         return;
     }
 
-    // Divide o lote em fatias de um milissegundo. É o que transforma "85
-    // pacotes no mesmo instante" - que entope a fila do roteador e derruba o
-    // ping de tudo na casa - em "85 pacotes ao longo de 10 ms", que a rede
-    // absorve sem notar.
+    // Cada destino é atendido em série. Com vários, duas fatias deixam tempo
+    // para o próximo quadro sem enviar um quadro-chave inteiro de uma vez.
+    const auto inicio = std::chrono::steady_clock::now();
     const size_t passos = static_cast<size_t>(espalhar / kPasso);
     const size_t porPasso = (midia.size() + passos - 1) / passos;
 
@@ -107,7 +112,10 @@ void Pacer::outgoing(rtc::message_vector& mensagens, const rtc::message_callback
     while (i < midia.size()) {
         const size_t ate = std::min(i + porPasso, midia.size());
         for (; i < ate; ++i) enviar(std::move(midia[i]));
-        if (i < midia.size()) std::this_thread::sleep_for(kPasso);
+        if (i < midia.size()) {
+            if (varios) std::this_thread::sleep_until(inicio + kPasso);
+            else std::this_thread::sleep_for(kPasso);
+        }
     }
 }
 

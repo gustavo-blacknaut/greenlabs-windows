@@ -13,7 +13,7 @@
 Unicode true
 
 !ifndef VERSAO
-  !define VERSAO "2.0.0"
+  !define VERSAO "2.0.1"
 !endif
 !ifndef SAIDA
   !define SAIDA "..\build\Release\bin\GreenLabs-Setup-${VERSAO}.exe"
@@ -23,6 +23,10 @@ Unicode true
 !endif
 !ifndef EXECUTAVEL
   !define EXECUTAVEL "..\build\Release\bin\GreenLabs.exe"
+!endif
+
+!ifndef SERVIDOR
+  !define SERVIDOR "..\build\Release\bin\greenlabs-server.exe"
 !endif
 
 !define NOME     "GreenLabs"
@@ -68,7 +72,7 @@ Section "Principal" SecPrincipal
 
   SetOutPath "$INSTDIR"
   File "${EXECUTAVEL}"
-  File /nonfatal "..\build\Release\bin\greenlabs-server.exe"
+  File "${SERVIDOR}"
 
   WriteRegStr HKCU "Software\${CHAVE}" "InstallDir" "$INSTDIR"
   WriteUninstaller "$INSTDIR\Desinstalar.exe"

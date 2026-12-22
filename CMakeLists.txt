@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(GreenLabs
-    VERSION 2.0.0
+    VERSION 2.0.1
     DESCRIPTION "Cliente nativo do GreenLabs 2.0 Live Streaming"
     LANGUAGES C CXX)
 

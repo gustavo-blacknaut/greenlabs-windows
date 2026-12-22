@@ -651,7 +651,7 @@ void ConexaoPar::receberCandidato(const std::string& candidato, const std::strin
 }
 
 void ConexaoPar::enviarVideo(const uint8_t* anexoB, size_t tamanho, int64_t tempoUs,
-                             bool chave) {
+                             bool chave, bool variosDestinos) {
     if (!d_->faixaVideo || !d_->aberta.load() || tamanho == 0) return;
 
     // Sem quadro-chave o decodificador do outro lado não tem por onde começar:
@@ -682,6 +682,7 @@ void ConexaoPar::enviarVideo(const uint8_t* anexoB, size_t tamanho, int64_t temp
             d_->empacotamento->startTimestamp +
             static_cast<uint32_t>(segundos * static_cast<double>(kRelogioVideo));
 
+        if (d_->pacer) d_->pacer->ajustarDestinos(variosDestinos);
         d_->faixaVideo->send(reinterpret_cast<const std::byte*>(anexoB), tamanho);
         d_->pacotes.fetch_add(1, std::memory_order_relaxed);
         d_->bytes.fetch_add(tamanho, std::memory_order_relaxed);

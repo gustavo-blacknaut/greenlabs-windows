@@ -8,6 +8,7 @@
 #include <bcrypt.h>
 #include <wincrypt.h>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -329,7 +330,7 @@ bool WebSocketClient::Interno::lerExato(uint8_t* destino, size_t quantos) {
 bool WebSocketClient::Interno::enviarQuadro(uint8_t opcode, const uint8_t* dados, size_t tamanho) {
     if (!ativo.load()) return false;
 
-    uint8_t cabecalho[14];
+    uint8_t cabecalho[6 + 125];
     size_t n = 0;
     cabecalho[n++] = static_cast<uint8_t>(0x80 | opcode);  // FIN: não fragmentamos
 
@@ -351,11 +352,17 @@ bool WebSocketClient::Interno::enviarQuadro(uint8_t opcode, const uint8_t* dados
     bytesAleatorios(mascara, sizeof(mascara));
     for (uint8_t b : mascara) cabecalho[n++] = b;
 
-    std::vector<uint8_t> corpo(tamanho);
-    for (size_t i = 0; i < tamanho; ++i) corpo[i] = dados[i] ^ mascara[i & 3];
+    std::vector<uint8_t> grande;
+    uint8_t* quadro = cabecalho;
+    if (tamanho > 125) {
+        grande.resize(n + tamanho);
+        std::copy_n(cabecalho, n, grande.data());
+        quadro = grande.data();
+    }
+    for (size_t i = 0; i < tamanho; ++i) quadro[n + i] = dados[i] ^ mascara[i & 3];
 
     std::lock_guard trava(travaEscrita);
-    return escreverTudo(cabecalho, n) && (tamanho == 0 || escreverTudo(corpo.data(), corpo.size()));
+    return escreverTudo(quadro, n + tamanho);
 }
 
 bool WebSocketClient::enviar(const std::string& mensagem) {

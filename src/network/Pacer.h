@@ -42,6 +42,7 @@ public:
 
     // Trocar de qualidade troca a taxa. Vale a partir do próximo pacote.
     void ajustarTaxa(uint32_t taxaBits);
+    void ajustarDestinos(bool varios);
 
     // Para o relatório: quanto está esperando na fila, em bytes, e quantos
     // pacotes foram descartados por ela ter estourado.

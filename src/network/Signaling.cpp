@@ -12,12 +12,6 @@
 namespace gl {
 namespace {
 
-int64_t agoraMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
-}
-
 int64_t monotonicoMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -38,7 +32,8 @@ struct Signaling::Interno {
     std::map<std::string, Participante> pessoas;
 
     std::atomic<int64_t> ping{0};
-    std::atomic<int64_t> enviadoEm{0};
+    const int64_t origem = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() - monotonicoMs();
     std::atomic<bool> pingando{false};
     std::thread threadPing;
 
@@ -94,6 +89,7 @@ bool Signaling::entrar(const std::string& servidor, const std::string& sala,
     if (!senhaLimpa.empty()) entrada["password"] = Json{senhaLimpa};
     if (!d_->socket.enviar(entrada.paraTexto())) return false;
 
+    d_->ping.store(0);
     d_->pingando.store(true);
     d_->threadPing = std::thread([this] { d_->lacoPing(); });
     return true;
@@ -121,13 +117,12 @@ void Signaling::Interno::lacoPing() {
     while (pingando.load()) {
         Json p = Json::objeto();
         p["type"] = Json{"ping"};
-        p["timestamp"] = Json{agoraMs()};
+        p["timestamp"] = Json{origem + monotonicoMs()};
         // O tempo de ida e volta é medido aqui, no relógio local, e informado ao
         // servidor. Calcular no servidor mediria descompasso de relógio entre as
         // máquinas, não latência.
         p["rtt"] = Json{ping.load()};
 
-        enviadoEm.store(monotonicoMs());
         if (!socket.enviar(p.paraTexto())) return;
 
         for (int i = 0; i < 10 && pingando.load(); ++i) {
@@ -152,7 +147,10 @@ void Signaling::Interno::tratar(const std::string& bruto) {
     }
 
     if (tipo == "pong") {
-        const int64_t ida = monotonicoMs() - enviadoEm.load();
+        const double enviado = msg.numero("timestamp");
+        const int64_t agora = origem + monotonicoMs();
+        if (!(enviado > 0 && enviado <= static_cast<double>(agora))) return;
+        const int64_t ida = agora - static_cast<int64_t>(enviado);
         ping.store(ida < 1 ? 1 : ida);
         return;
     }

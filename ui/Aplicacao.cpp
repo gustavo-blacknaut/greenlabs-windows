@@ -2914,11 +2914,12 @@ void Aplicacao::Interno::enviarQuadroParaTodos(const PacoteCodificado& pacote) {
         destinosVideo.clear();
         destinosVideo.reserve(conexoes.size());
         for (auto& [id, conexao] : conexoes) {
-            if (conexao) destinosVideo.push_back(conexao);
+            if (conexao && conexao->pronto()) destinosVideo.push_back(conexao);
         }
     }
+    const bool varios = destinosVideo.size() >= 3 && kQualidades[qualidadeEscolhida].fps >= 60;
     for (auto& conexao : destinosVideo) {
-        conexao->enviarVideo(pacote.dados, pacote.tamanho, pacote.tempoUs, pacote.chave);
+        conexao->enviarVideo(pacote.dados, pacote.tamanho, pacote.tempoUs, pacote.chave, varios);
     }
 }
 

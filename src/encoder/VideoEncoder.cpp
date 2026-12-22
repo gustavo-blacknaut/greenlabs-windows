@@ -101,6 +101,7 @@ bool VideoEncoder::iniciar(ID3D11Device* dispositivo, const ConfigEncoder& confi
     if (d_->iniciado) return true;
     d_->dispositivo = dispositivo;
     d_->config = config;
+    d_->entradasPedidas = 0;
     d_->consumidor = std::move(consumidor);
 
     HRESULT resultado = ::MFStartup(MF_VERSION, MFSTARTUP_LITE);
